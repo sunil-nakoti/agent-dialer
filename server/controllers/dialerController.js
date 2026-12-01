@@ -1,0 +1,1261 @@
+// server/controllers/dialerController.js
+//
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  DIALER CONTROLLER  (Multi-Tenant)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//
+//  Key multi-tenant design decisions:
+//
+//  1. HTTP handlers (createCampaign, getCampaigns, etc.) use req.tenantDb.
+//
+//  2. Dialer worker (startDialerWorkerForCampaign / processCampaignCalls)
+//     runs asynchronously via setInterval — it has NO req object.
+//     Solution: the campaignId-to-tenantId mapping is stored in memory in
+//     `campaignTenantMap`. When a campaign is started, its tenantId is
+//     registered. The worker calls getTenantDb(tenantId) directly.
+//
+//  3. processContactsInBackground (background job after campaign creation)
+//     receives tenantId as a parameter.
+//
+//  4. Twilio webhook routes (outboundIvr, processOutboundIvr,
+//     twilioStatusCallback) resolve tenantId via ?tenantId= query param.
+//
+//  5. startActiveCampaignWorkersOnBoot is called at app start. It queries
+//     ALL tenant databases (via getConnectionHealth()) to find running
+//     campaigns and restart their workers. This is the only place we
+//     iterate over tenants without a request context.
+//
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+'use strict';
+
+const Twilio = require('twilio');
+const moment = require('moment-timezone');
+const mongoose = require('mongoose');
+const axios = require('axios');
+
+const { getTenantDb, getConnectionHealth } = require('../db/connectionManager');
+const { getModels } = require('../models/tenantModels');
+const { getTwilioSettings } = require('../utils/twilioService');
+const { makeCall, fetchCallDetails, updateCall } = require('../utils/callProvider');
+const { runAllComplianceChecks } = require('../utils/compliance');
+// [Hydrogen 4] Added missing Agent Simulator service import for outbound IVR AI routing
+const agentSimService = require('../services/agentSimulatorService');
+
+// ─── In-memory maps ───────────────────────────────────────────────────────────
+// campaignId → intervalId (worker timer)
+const activeCampaignWorkers = new Map();
+// campaignId → tenantId  (needed by worker which has no req object)
+const campaignTenantMap = new Map();
+
+// ─── Discord Webhook ──────────────────────────────────────────────────────────
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
+
+// ─── Normalise phone numbers ──────────────────────────────────────────────────
+const normalizePhoneNumber = (phone) => {
+  if (!phone) return null;
+  const trimmed = phone.trim().replace(/[^\d+]/g, '');
+  if (/^\d{10}$/.test(trimmed)) return `+1${trimmed}`;
+  if (/^1\d{10}$/.test(trimmed)) return `+${trimmed}`;
+  if (/^\+[1-9]\d{7,14}$/.test(trimmed)) return trimmed;
+  return null;
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  BACKGROUND CONTACT PROCESSING
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+const processContactsInBackground = async (campaignId, contactGroupId, campaignCallerIds, tenantId) => {
+  console.log(`[Background] Starting contact processing for Campaign: ${campaignId}, Tenant: ${tenantId}`);
+
+  const tenantDb = getTenantDb(tenantId);
+  const { Campaign, Contact, VoiceDialerLog, DNCContact } = getModels(tenantDb);
+
+  try {
+    const campaign = await Campaign.findById(campaignId);
+    if (!campaign) return console.error(`[Background] Campaign ${campaignId} not found.`);
+
+    const BATCH_SIZE = 10000;
+    let totalProcessed = 0, totalQueued = 0, totalDNCBlocked = 0, totalInvalidSkipped = 0;
+    let callerIdIndex = 0;
+
+    // Preload DNC set once
+    const dncDocs = await DNCContact.find({}, { phone: 1 }).lean();
+    const dncSet = new Set(
+      dncDocs.flatMap(({ phone }) => {
+        const norm = normalizePhoneNumber(phone);
+        return norm ? [norm, norm.slice(3)] : [];
+      })
+    );
+
+    const totalContactsInGroup = await Contact.countDocuments({ groups: contactGroupId });
+    let lastId = null;
+
+    while (true) {
+      const query = lastId
+        ? { _id: { $gt: lastId }, groups: contactGroupId }
+        : { groups: contactGroupId };
+
+      const contactsBatch = await Contact.find(query)
+        .sort({ _id: 1 })
+        .limit(BATCH_SIZE)
+        .select({ _id: 1, phone1: 1, phone2: 1, phone3: 1 })
+        .lean();
+
+      if (!contactsBatch.length) break;
+
+      lastId = contactsBatch[contactsBatch.length - 1]._id;
+      const logsToInsert = [];
+
+      for (const contact of contactsBatch) {
+        const uniquePhones = [...new Set([contact.phone1, contact.phone2, contact.phone3].filter(Boolean))];
+
+        for (const phone of uniquePhones) {
+          const normalizedPhone = normalizePhoneNumber(phone);
+          totalProcessed++;
+
+          if (!normalizedPhone) { totalInvalidSkipped++; continue; }
+
+          const isOnDNC = dncSet.has(normalizedPhone) || dncSet.has(normalizedPhone.slice(3));
+          const status = isOnDNC ? 'dnc-blocked' : 'queued';
+          if (isOnDNC) totalDNCBlocked++; else totalQueued++;
+
+          logsToInsert.push({
+            campaignId,
+            contactId: contact._id,
+            phoneNumber: normalizedPhone,
+            callerId: campaignCallerIds[callerIdIndex],
+            status,
+            twilioCallDetails: isOnDNC ? { reason: 'Blocked by DNC list' } : {},
+            createdAt: moment().tz('UTC').toDate(),
+            updatedAt: moment().tz('UTC').toDate(),
+          });
+
+          callerIdIndex = (callerIdIndex + 1) % campaignCallerIds.length;
+        }
+      }
+
+      if (logsToInsert.length) {
+        try {
+          await VoiceDialerLog.insertMany(logsToInsert, { ordered: false });
+        } catch (err) {
+          if (err.code !== 11000 && !err.writeErrors?.every(e => e.code === 11000)) {
+            console.error(`[Background] Non-duplicate insert error:`, err.message);
+          }
+        }
+      }
+
+      console.log(`[Background] Batch complete: ${totalProcessed}/${totalContactsInGroup}, Queued=${totalQueued}, DNC=${totalDNCBlocked}, Invalid=${totalInvalidSkipped}`);
+    }
+
+    await Campaign.findByIdAndUpdate(campaignId, {
+      totalContactsInGroup,
+      contactsQueued: totalQueued,
+      status: 'queued',
+    });
+
+    console.log(`[Background] ✅ Campaign ${campaignId} ready. Queued=${totalQueued}, DNC=${totalDNCBlocked}, Invalid=${totalInvalidSkipped}`);
+
+  } catch (error) {
+    console.error(`[Background] ❌ Campaign ${campaignId} processing failed:`, error);
+    const { Campaign } = getModels(getTenantDb(tenantId));
+    await Campaign.findByIdAndUpdate(campaignId, { status: 'failed', $set: { errorDetails: error.message } });
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  HTTP HANDLERS (use req.tenantDb)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// @route   POST /api/dialer/campaigns
+exports.createCampaign = async (req, res) => {
+  try {
+    const {
+      name, contactGroup, callerIds, assignedAgentId,
+      callsPerMinute, voicemailUrl, pressOneForwardTo, pressTwoForwardTo,
+      pressOneLabel,
+      // [Hydrogen 4] Accept AI Agent fields when creating a campaign
+      agentSimEnabled, agentSimAgentId,
+    } = req.body;
+
+    if (!name || !contactGroup || !callerIds || !callsPerMinute) {
+      return res.status(400).json({ message: 'Missing required fields: name, contactGroup, callerIds, callsPerMinute.' });
+    }
+    if (!Array.isArray(callerIds) || callerIds.length === 0) {
+      return res.status(400).json({ message: 'At least one Caller ID must be provided as an array.' });
+    }
+    if (callsPerMinute < 1 || callsPerMinute > 60) {
+      return res.status(400).json({ message: 'callsPerMinute must be between 1 and 60.' });
+    }
+
+    const { Campaign, ContactGroup, TwilioNumber, BulkvsNumber, TelnyxNumber, Agent } = getModels(req.tenantDb);
+    const tenantId = req.tenantId; // Set by tenantMiddleware
+
+    const group = await ContactGroup.findById(contactGroup);
+    if (!group) return res.status(400).json({ message: 'Invalid contact group.' });
+
+    const [existingTwilio, existingBulkvs, existingTelnyx] = await Promise.all([
+      TwilioNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
+      BulkvsNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
+      TelnyxNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
+    ]);
+
+    const allValidNumbers = new Set([
+      ...existingTwilio.map(n => n.phoneNumber),
+      ...existingBulkvs.map(n => n.phoneNumber),
+      ...existingTelnyx.map(n => n.phoneNumber),
+    ]);
+
+    if (allValidNumbers.size !== callerIds.length) {
+      const invalid = callerIds.filter(id => !allValidNumbers.has(id));
+      return res.status(400).json({ message: 'One or more Caller IDs are not valid numbers you own.', invalidNumbers: invalid });
+    }
+
+    if (assignedAgentId && assignedAgentId !== 'auto') {
+      const agent = await Agent.findById(assignedAgentId);
+      if (!agent) return res.status(400).json({ message: 'Invalid assigned agent ID.' });
+    }
+
+    // Store tenantId ON the campaign so the background worker can resolve the tenant DB
+    const campaign = await new Campaign({
+      name,
+      contactGroup,
+      callerIds,
+      tenantId,                // ← Critical: needed by async worker
+      assignedAgentId: assignedAgentId === 'auto' ? null : assignedAgentId,
+      callsPerMinute,
+      status: 'pending',
+      totalContactsInGroup: 0,
+      contactsQueued: 0,
+      voicemailUrl: voicemailUrl || null,
+      pressOneForwardTo: pressOneForwardTo || null,
+      pressTwoForwardTo: pressTwoForwardTo || null,
+      pressOneLabel: pressOneLabel || 'our agent',
+      // [Hydrogen 4] Persist Agent Simulator fields on the Campaign document
+      agentSimEnabled: Boolean(agentSimEnabled),
+      agentSimAgentId: agentSimEnabled ? (agentSimAgentId || null) : null,
+      createdAt: moment().tz('UTC').toDate(),
+      updatedAt: moment().tz('UTC').toDate(),
+    }).save();
+
+    // Kick off background contact processing — passes tenantId explicitly
+    setTimeout(() => {
+      processContactsInBackground(campaign._id, contactGroup, callerIds, tenantId);
+    }, 100);
+
+    res.status(201).json({
+      message: 'Campaign creation initiated. Contacts are being queued in the background.',
+      campaign,
+      status: 'processing_contacts',
+    });
+  } catch (error) {
+    console.error('[Dialer] createCampaign error:', error);
+    if (error.code === 11000) {
+      return res.status(400).json({ message: 'Campaign name already exists. Please choose a different name.' });
+    }
+    res.status(500).json({ message: 'Server error while creating campaign.', error: error.message });
+  }
+};
+
+// @route   GET /api/dialer/campaigns
+exports.getCampaigns = async (req, res) => {
+  try {
+    const { Campaign } = getModels(req.tenantDb);
+    const { role, _id: userId } = req.user;
+
+    let query = {};
+    if (role === 'agent') query.assignedAgentId = userId;
+
+    const campaigns = await Campaign.find(query)
+      .populate('contactGroup', 'name')
+      .populate('assignedAgentId', 'firstName lastName')
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({ message: 'Campaigns retrieved successfully.', campaigns });
+  } catch (error) {
+    console.error('[Dialer] getCampaigns error:', error);
+    res.status(500).json({ message: 'Server error while fetching campaigns.', error: error.message });
+  }
+};
+
+// @route   PUT /api/dialer/campaigns/:id/status
+exports.updateCampaignStatus = async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  if (!['running', 'paused'].includes(status)) {
+    return res.status(400).json({ message: 'Invalid campaign status. Must be "running" or "paused".' });
+  }
+
+  try {
+    const { Campaign } = getModels(req.tenantDb);
+    const campaign = await Campaign.findById(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found.' });
+
+    if (['completed', 'failed'].includes(campaign.status)) {
+      return res.status(400).json({ message: `Campaign is already ${campaign.status} and cannot be modified.` });
+    }
+
+    campaign.status = status;
+    await campaign.save();
+
+    const tenantId = req.tenantId;
+
+    if (status === 'running') {
+      startDialerWorkerForCampaign(campaign._id.toString(), tenantId);
+      res.status(200).json({ message: `Campaign '${campaign.name}' started.`, campaign });
+    } else {
+      stopDialerWorkerForCampaign(campaign._id.toString());
+      res.status(200).json({ message: `Campaign '${campaign.name}' paused.`, campaign });
+    }
+  } catch (error) {
+    console.error('[Dialer] updateCampaignStatus error:', error);
+    res.status(500).json({ message: 'Server error updating campaign status.', error: error.message });
+  }
+};
+
+// @route   DELETE /api/dialer/campaigns/:id
+exports.deleteCampaign = async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const { Campaign, VoiceDialerLog } = getModels(req.tenantDb);
+
+    const campaign = await Campaign.findByIdAndDelete(id);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found.' });
+
+    stopDialerWorkerForCampaign(id);
+    await VoiceDialerLog.deleteMany({ campaignId: id });
+
+    res.status(200).json({ message: 'Campaign and its logs deleted successfully.' });
+  } catch (error) {
+    console.error('[Dialer] deleteCampaign error:', error);
+    res.status(500).json({ message: 'Server error deleting campaign.', error: error.message });
+  }
+};
+
+// @route   GET /api/dialer/campaigns/:campaignId/logs
+exports.getVoiceDialerLogsForCampaign = async (req, res) => {
+  const { campaignId } = req.params;
+  const { page = 1, pageSize = 10, searchQuery = '' } = req.query;
+
+  const limit = parseInt(pageSize, 10);
+  const skip = (parseInt(page, 10) - 1) * limit;
+
+  if (!campaignId || !mongoose.Types.ObjectId.isValid(campaignId)) {
+    return res.status(400).json({ message: 'Invalid campaign ID.' });
+  }
+
+  try {
+    const { Campaign, VoiceDialerLog } = getModels(req.tenantDb);
+
+    const campaign = await Campaign.findById(campaignId);
+    if (!campaign) return res.status(404).json({ message: 'Campaign not found.' });
+
+    let matchQuery = { campaignId: new mongoose.Types.ObjectId(campaignId) };
+
+    if (searchQuery) {
+      matchQuery.$or = [
+        { phoneNumber: new RegExp(searchQuery, 'i') },
+        { status: new RegExp(searchQuery, 'i') },
+        { 'twilioCallDetails.error': new RegExp(searchQuery, 'i') },
+        { 'twilioCallDetails.reason': new RegExp(searchQuery, 'i') },
+      ];
+    }
+
+    const pipeline = [
+      { $match: matchQuery },
+      { $addFields: { sortOrder: { $cond: { if: { $eq: ['$status', 'queued'] }, then: 1, else: 0 } } } },
+      { $sort: { sortOrder: 1, createdAt: -1 } },
+      {
+        $facet: {
+          metadata: [{ $count: 'totalEntries' }],
+          data: [
+            { $skip: skip },
+            { $limit: limit },
+            { $lookup: { from: 'contacts', localField: 'contactId', foreignField: '_id', as: 'contactInfo' } },
+            { $unwind: { path: '$contactInfo', preserveNullAndEmptyArrays: true } },
+            {
+              $project: {
+                _id: 1, campaignId: 1, phoneNumber: 1, callerId: 1, status: 1,
+                callSid: 1, twilioCallDetails: 1, attemptCount: 1, createdAt: 1, updatedAt: 1,
+                contactId: {
+                  _id: '$contactInfo._id', firstName: '$contactInfo.firstName',
+                  lastName: '$contactInfo.lastName', phone1: '$contactInfo.phone1',
+                  phone2: '$contactInfo.phone2', phone3: '$contactInfo.phone3',
+                },
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    const result = await VoiceDialerLog.aggregate(pipeline);
+    const logs = result[0].data;
+    const totalEntries = result[0].metadata.length > 0 ? result[0].metadata[0].totalEntries : 0;
+
+    res.status(200).json({
+      message: `Voice Dialer Logs for Campaign ${campaign.name} retrieved successfully.`,
+      voiceDialerLogs: logs,
+      totalEntries,
+      totalPages: Math.ceil(totalEntries / limit),
+      currentPage: parseInt(page, 10),
+      pageSize: limit,
+    });
+  } catch (error) {
+    console.error('[Dialer] getVoiceDialerLogsForCampaign error:', error);
+    res.status(500).json({ message: 'Server error while fetching voice dialer logs.', error: error.message });
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  TWILIO WEBHOOKS  (public — resolve tenant via ?tenantId= query param)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// @route   GET /api/dialer/outbound-ivr  (Twilio GET webhook)
+exports.outboundIvr = async (req, res) => {
+  const voiceResponse = new Twilio.twiml.VoiceResponse();
+
+  const customerPhoneNumber = encodeURIComponent((req.query.customerPhoneNumber || '').trim());
+  const twilioCallerId = encodeURIComponent((req.query.twilioCallerId || '').trim());
+  const campaignId = (req.query.campaignId || '').trim();
+  const contactId = (req.query.contactId || '').trim();
+  const tenantId = (req.query.tenantId || '').trim();
+
+  const decodedPhone = decodeURIComponent(customerPhoneNumber);
+  // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
+  const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+
+  // Resolve tenant if available (for contact name lookup)
+  let firstName = 'customer';
+  let voicemailUrl = null;
+  let pressOneLabel = 'our agent';
+
+  if (tenantId) {
+    try {
+      const tenantDb = getTenantDb(tenantId);
+      const { Contact, Campaign } = getModels(tenantDb);
+
+      const normalizedPhone = decodedPhone.replace(/\D/g, '').replace(/^1/, '');
+      if (normalizedPhone) {
+        const contact = await Contact.findOne({
+          $or: [{ phone1: normalizedPhone }, { phone2: normalizedPhone }, { phone3: normalizedPhone }],
+        }).select('firstName');
+        if (contact?.firstName) firstName = contact.firstName;
+      }
+
+      if (campaignId) {
+        const campaign = await Campaign.findById(campaignId).select('voicemailUrl pressOneLabel connectMode agentConnectMode assignedAgentId agentSimEnabled agentSimAgentId').lean();
+        if (campaign) {
+          voicemailUrl  = campaign.voicemailUrl;
+          pressOneLabel = campaign.pressOneLabel || 'our agent';
+
+          // ── Agent-connect mode: skip IVR, bridge directly to agent ──────────
+          // Default is agent-connect; IVR is only used if explicitly set to 'ivr'
+          // === Agent Simulator AI override (takes priority) ===
+          if (campaign.agentSimEnabled && campaign.agentSimAgentId) {
+            try {
+              const tenantDbForAI = getTenantDb(tenantId);
+              const cfg = await agentSimService.getAgentSimulatorConfig(tenantDbForAI);
+              if (cfg) {
+                console.log('[IVR] AI Agent routing: agentId=' + campaign.agentSimAgentId);
+                const aiResp = new Twilio.twiml.VoiceResponse();
+                // [Hydrogen 4] Also pass from & to query params for Agent Simulator context
+                // aiResp.redirect(
+                //   cfg.baseUrl + '/api/twilio/outbound-answered' +
+                //   '?apiKey=' + encodeURIComponent(cfg.apiKey) +
+                //   '&agentId=' + encodeURIComponent(campaign.agentSimAgentId) +
+                //   '&campaignId=' + encodeURIComponent(campaignId)
+                // );
+                aiResp.redirect(
+                  cfg.baseUrl + '/api/twilio/outbound-answered' +
+                  '?apiKey=' + encodeURIComponent(cfg.apiKey) +
+                  '&agentId=' + encodeURIComponent(campaign.agentSimAgentId) +
+                  '&campaignId=' + encodeURIComponent(campaignId) +
+                  '&from=' + encodeURIComponent(req.query.customerPhoneNumber || '') +
+                  '&to=' + encodeURIComponent(req.query.twilioCallerId || '')
+                );
+                res.type('text/xml');
+                return res.send(aiResp.toString());
+              }
+            } catch (aiErr) {
+              console.error('[IVR] Agent Simulator routing error:', aiErr.message);
+            }
+          }
+          // === End Agent Simulator AI override ===
+
+          if (campaign.connectMode !== 'ivr') {
+            const { Agent } = getModels(tenantDb);
+            let agentPhone = null;
+
+            if (campaign.agentConnectMode === 'assigned' && campaign.assignedAgentId) {
+              const agent = await Agent.findById(campaign.assignedAgentId).select('phone isOnCall').lean();
+              if (agent && agent.phone && !agent.isOnCall) agentPhone = agent.phone;
+            } else if (campaign.agentConnectMode === 'any_available') {
+              const freeAgent = await Agent.findOne({ isOnCall: false }).select('phone').lean();
+              if (freeAgent?.phone) agentPhone = freeAgent.phone;
+            }
+
+            if (agentPhone) {
+              // Redirect: dial agent directly instead of playing IVR
+              const connectResp = new Twilio.twiml.VoiceResponse();
+              const dial = connectResp.dial({ callerId: decodeURIComponent(twilioCallerId), timeout: 30 });
+              dial.number(agentPhone);
+              res.type('text/xml');
+              return res.send(connectResp.toString());
+            }
+            // No free agent found — politely hang up
+            const busyResp = new Twilio.twiml.VoiceResponse();
+            busyResp.say({ voice: 'Polly.Amy' }, 'All agents are currently busy. Please expect a call back shortly.');
+            busyResp.hangup();
+            res.type('text/xml');
+            return res.send(busyResp.toString());
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[IVR] Error resolving tenant context:', e.message);
+    }
+  }
+
+  const actionUrl = `${baseUrl}/api/dialer/process-outbound-ivr` +
+    `?customerPhoneNumber=${customerPhoneNumber}` +
+    `&twilioCallerId=${twilioCallerId}` +
+    `&campaignId=${encodeURIComponent(campaignId)}` +
+    `&contactId=${encodeURIComponent(contactId)}` +
+    `&tenantId=${encodeURIComponent(tenantId)}` +
+    `&firstName=${encodeURIComponent(firstName)}`;
+
+  const gather = voiceResponse.gather({ numDigits: 1, action: actionUrl, method: 'POST', timeout: 15 });
+
+  if (voicemailUrl) {
+    // Play the MP3 first, then prompt
+    const filename = voicemailUrl.startsWith('http')
+      ? (() => { try { return new URL(voicemailUrl).pathname; } catch { return voicemailUrl; } })()
+      : voicemailUrl;
+    const filenameOnly = filename.split('/').pop();
+    const absoluteUrl = `${baseUrl}/api/upload/play/${filenameOnly}`;
+    gather.play(absoluteUrl);
+    gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+  } else {
+    gather.say({ voice: 'Polly.Amy' }, `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`);
+  }
+
+  voiceResponse.say({ voice: 'Polly.Amy' }, "We didn't receive any input. Goodbye.");
+  voiceResponse.hangup();
+
+  res.type('text/xml');
+  res.send(voiceResponse.toString());
+};
+
+// @route   POST /api/dialer/process-outbound-ivr
+exports.processOutboundIvr = async (req, res) => {
+  const voiceResponse = new Twilio.twiml.VoiceResponse();
+  const { Digits: digit, CallSid: callSid } = req.body;
+  const { customerPhoneNumber, twilioCallerId, campaignId, contactId, tenantId } = req.query;
+
+  let pressOneForwardTo = null;
+  let pressTwoForwardTo = null;
+
+  if (tenantId && campaignId) {
+    try {
+      const tenantDb = getTenantDb(tenantId);
+      const { Campaign, CallLog, VoiceDialerLog } = getModels(tenantDb);
+
+      const campaign = await Campaign.findById(campaignId).select('pressOneForwardTo pressTwoForwardTo').lean();
+      if (campaign) {
+        pressOneForwardTo = campaign.pressOneForwardTo;
+        pressTwoForwardTo = campaign.pressTwoForwardTo;
+      }
+
+      // Update logs based on digit pressed
+      const statusUpdate = ['1', '2'].includes(digit) ? 'answered' : null;
+      if (statusUpdate) {
+        await Promise.all([
+          CallLog.findOneAndUpdate({ callSid }, { status: statusUpdate }),
+          VoiceDialerLog.findOneAndUpdate({ callSid }, { status: statusUpdate }),
+        ]).catch(err => console.error('[IVR] Log update error:', err.message));
+      }
+    } catch (e) {
+      console.error('[IVR] processOutboundIvr tenant resolution error:', e.message);
+    }
+  }
+
+  const forwardTo = (targetNumber, label) => {
+    if (!targetNumber) {
+      voiceResponse.say({ voice: 'Polly.Amy' }, 'Sorry, this option is not available. Goodbye.');
+      voiceResponse.hangup();
+      return;
+    }
+    const dial = voiceResponse.dial({ callerId: decodeURIComponent(twilioCallerId || '') });
+    dial.number(targetNumber);
+  };
+
+  switch (digit) {
+    case '1': forwardTo(pressOneForwardTo, 'pressOne'); break;
+    default:
+      voiceResponse.say({ voice: 'Polly.Amy' }, 'Thank you. Goodbye.');
+      voiceResponse.hangup();
+  }
+
+  res.type('text/xml');
+  res.send(voiceResponse.toString());
+};
+
+// @route   POST /api/dialer/twilio-status-callback
+exports.twilioStatusCallback = async (req, res) => {
+  const { CallSid, CallStatus, CallDuration, To, From, RecordingUrl } = req.body;
+  const tenantId = req.query.tenantId;
+
+  console.log(`[StatusCB] SID=${CallSid}, Status=${CallStatus}, Duration=${CallDuration}, Tenant=${tenantId}`);
+
+  if (!tenantId) {
+    console.warn('[StatusCB] No tenantId — cannot update logs.');
+    return res.status(200).send('<Response/>');
+  }
+
+  try {
+    const tenantDb = getTenantDb(tenantId);
+    const { Campaign, VoiceDialerLog, CallLog, Agent } = getModels(tenantDb);
+
+    const [logEntry, callLog] = await Promise.all([
+      VoiceDialerLog.findOne({ callSid: CallSid }),
+      CallLog.findOne({ callSid: CallSid }),
+    ]);
+
+    // ── Update agent isOnCall flag for agent-connect campaigns ──────────────
+    if (logEntry?.agentId || callLog?.agentId) {
+      const agentId = logEntry?.agentId || callLog?.agentId;
+      const terminalStates = ['completed', 'failed', 'no-answer', 'busy', 'canceled'];
+      if (CallStatus === 'in-progress') {
+        await Agent.findByIdAndUpdate(agentId, { isOnCall: true, currentCallSid: CallSid }).catch(() => {});
+      } else if (terminalStates.includes(CallStatus)) {
+        await Agent.findByIdAndUpdate(agentId, { isOnCall: false, currentCallSid: null }).catch(() => {});
+      }
+    }
+
+
+    if (!logEntry && !callLog) {
+      return res.status(200).send('<Response/>');
+    }
+
+    let newVoiceStatus = CallStatus;
+    let newCallStatus = CallStatus;
+
+    const updateCallLog = {
+      status: newCallStatus, to: To, from: From, callType: 'outbound',
+      ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
+      ...(RecordingUrl && { callRecordingUrl: RecordingUrl }),
+      twilioCallDetails: req.body,
+    };
+    const updateVoiceLog = {
+      status: newVoiceStatus,
+      ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
+      twilioCallDetails: req.body,
+    };
+
+    let incrementCompleted = false;
+
+    switch (CallStatus) {
+      case 'answered':
+        if (logEntry && logEntry.status !== 'answered') {
+          await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsAnswered: 1 } });
+        }
+        break;
+      case 'completed':
+        if (!(logEntry?.status === 'answered' || callLog?.status === 'answered')) {
+          updateVoiceLog.status = 'no-answer';
+          updateCallLog.status = 'no-answer';
+        } else {
+          updateVoiceLog.status = 'completed';
+        }
+        incrementCompleted = true;
+        break;
+      case 'failed':
+      case 'no-answer':
+      case 'busy':
+      case 'canceled':
+        incrementCompleted = true;
+        break;
+    }
+
+    // Fetch call cost and duration on completion
+    if (CallStatus === 'completed' && CallSid) {
+      try {
+        const details = await fetchCallDetails(tenantDb, CallSid);
+        if (details) {
+          if (details.price)    updateCallLog.callCost     = details.price;
+          if (details.duration) {
+            updateCallLog.callDuration  = details.duration;
+            updateVoiceLog.callDuration = details.duration;
+          }
+          if (details.direction?.includes('inbound')) updateCallLog.callType = 'inbound';
+        }
+      } catch (err) {
+        console.warn('[StatusCB] Failed to fetch call details:', err.message);
+      }
+    }
+
+    // Apply updates
+    const saves = [];
+    if (logEntry) saves.push(Object.assign(logEntry, updateVoiceLog) && logEntry.save());
+    if (callLog) saves.push(Object.assign(callLog, updateCallLog) && callLog.save());
+    await Promise.all(saves);
+
+    if (
+      incrementCompleted && logEntry &&
+      !['completed', 'failed', 'no-answer', 'busy', 'canceled'].includes(logEntry.status)
+    ) {
+      await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsCompleted: 1 } });
+    }
+
+    // Check if campaign is complete
+    if (logEntry?.campaignId) {
+      const campaign = await Campaign.findById(logEntry.campaignId);
+      if (campaign?.status === 'running') {
+        const [remainingQueued, activeDialing] = await Promise.all([
+          VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'queued' }),
+          VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'dialing' }),
+        ]);
+        if (remainingQueued === 0 && activeDialing === 0) {
+          await Campaign.findOneAndUpdate({ _id: campaign._id, status: 'running' }, { $set: { status: 'completed' } });
+          stopDialerWorkerForCampaign(campaign._id.toString());
+          console.log(`[StatusCB] Campaign ${campaign.name} completed.`);
+        }
+      }
+    }
+
+    res.status(200).send('<Response/>');
+  } catch (error) {
+    console.error(`[StatusCB] Error for CallSid ${CallSid}:`, error);
+    res.status(500).send('<Response/>');
+  }
+};
+
+// @route   POST /api/dialer/recording-status-callback
+exports.recordingStatusCallback = async (req, res) => {
+  const { CallSid, RecordingUrl, RecordingDuration } = req.body;
+  const tenantId = req.query.tenantId;
+
+  console.log(`[RecordingCB] SID=${CallSid}, Duration=${RecordingDuration}, URL=${RecordingUrl}, Tenant=${tenantId}`);
+
+  if (!tenantId) return res.status(200).send('<Response/>');
+
+  try {
+    const tenantDb = getTenantDb(tenantId);
+    const { CallLog } = getModels(tenantDb);
+
+    if (RecordingUrl) {
+      await CallLog.findOneAndUpdate(
+        { callSid: CallSid },
+        { callRecordingUrl: `${RecordingUrl}.mp3` } // Add .mp3 extension for direct playback
+      );
+    }
+  } catch (err) {
+    console.error('[RecordingCB] Error:', err.message);
+  }
+
+  res.status(200).send('<Response/>');
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  DIALER WORKER MANAGEMENT
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const startDialerWorkerForCampaign = async (campaignId, tenantId) => {
+  if (activeCampaignWorkers.has(campaignId)) {
+    clearInterval(activeCampaignWorkers.get(campaignId));
+    activeCampaignWorkers.delete(campaignId);
+  }
+
+  // Register tenantId so processCampaignCalls can retrieve it
+  if (tenantId) campaignTenantMap.set(campaignId, tenantId);
+
+  const resolvedTenantId = campaignTenantMap.get(campaignId);
+  if (!resolvedTenantId) {
+    return console.error(`[Worker] Cannot start worker for campaign ${campaignId} — no tenantId registered.`);
+  }
+
+  const tenantDb = getTenantDb(resolvedTenantId);
+  const { Campaign } = getModels(tenantDb);
+
+  const campaign = await Campaign.findById(campaignId);
+  if (!campaign || campaign.status !== 'running') {
+    return console.log(`[Worker] Campaign ${campaignId} is not running.`);
+  }
+
+  const intervalMs = Math.max(1000, 60000 / campaign.callsPerMinute);
+  console.log(`[Worker] Starting campaign "${campaign.name}" at ${campaign.callsPerMinute} CPM`);
+
+  const intervalId = setInterval(async () => {
+    try {
+      await processCampaignCalls(campaignId);
+    } catch (error) {
+      console.error(`[Worker] Error for campaign ${campaignId}:`, error.message);
+    }
+  }, intervalMs);
+
+  activeCampaignWorkers.set(campaignId, intervalId);
+};
+
+const stopDialerWorkerForCampaign = (campaignId) => {
+  if (activeCampaignWorkers.has(campaignId)) {
+    clearInterval(activeCampaignWorkers.get(campaignId));
+    activeCampaignWorkers.delete(campaignId);
+    campaignTenantMap.delete(campaignId);
+    console.log(`[Worker] Stopped campaign ${campaignId}`);
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  CALL PROCESSING LOOP (runs on every worker tick)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const processCampaignCalls = async (campaignId) => {
+  const tenantId = campaignTenantMap.get(campaignId);
+  if (!tenantId) {
+    return console.error(`[Worker] No tenantId for campaign ${campaignId} — stopping worker.`);
+  }
+
+  const tenantDb = getTenantDb(tenantId);
+  const { Campaign, VoiceDialerLog, CallLog, ComplianceSettings } = getModels(tenantDb);
+
+  const campaign = await Campaign.findById(campaignId)
+    .select({ status: 1, name: 1, callsPerMinute: 1, assignedAgentId: 1, contactGroup: 1, voicemailUrl: 1, pressOneForwardTo: 1, pressTwoForwardTo: 1, pressOneLabel: 1, connectMode: 1, agentConnectMode: 1 })
+    .lean();
+
+  if (!campaign || campaign.status !== 'running') {
+    stopDialerWorkerForCampaign(campaignId);
+    return;
+  }
+
+  // ── Agent-connect backpressure: if all agents are busy, skip this tick ──────
+  if (campaign.connectMode === 'agent' && campaign.agentConnectMode === 'any_available') {
+    const { Agent } = getModels(tenantDb);
+    const freeAgents = await Agent.countDocuments({ isOnCall: false });
+    if (freeAgents === 0) {
+      console.log(`[Worker] Campaign "${campaign.name}" — all agents busy, skipping tick.`);
+      return;
+    }
+  }
+
+  const queuedLogEntry = await VoiceDialerLog.findOne({ campaignId: campaign._id, status: 'queued' })
+    .populate('contactId');
+
+  if (!queuedLogEntry) {
+    const activeDialing = await VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'dialing' });
+    if (activeDialing === 0) {
+      await Campaign.findByIdAndUpdate(campaignId, { status: 'completed' });
+      stopDialerWorkerForCampaign(campaignId);
+      console.log(`[Worker] Campaign "${campaign.name}" completed.`);
+    }
+    return;
+  }
+
+  const contact = queuedLogEntry.contactId;
+  if (!contact) {
+    queuedLogEntry.status = 'failed';
+    queuedLogEntry.twilioCallDetails = { error: 'Contact not found' };
+    await queuedLogEntry.save();
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1, contactsCompleted: 1 } });
+    return;
+  }
+
+  // ── Create initial CallLog ────────────────────────────────────────────────
+  const callLog = new CallLog({
+    campaignId: campaign._id,
+    contactId: contact._id,
+    phoneNumber: queuedLogEntry.phoneNumber,
+    agentId: campaign.assignedAgentId || queuedLogEntry.agentId,
+    status: 'initiated',
+    to: queuedLogEntry.phoneNumber,
+    from: queuedLogEntry.callerId,
+    callType: 'outbound',
+  });
+
+  try {
+    await callLog.save();
+  } catch (saveError) {
+    console.error('[Worker] Failed to save initial CallLog:', saveError.message);
+    queuedLogEntry.status = 'failed';
+    queuedLogEntry.twilioCallDetails = { error: saveError.message };
+    await queuedLogEntry.save();
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1, contactsCompleted: 1 } });
+    return;
+  }
+
+  // ── Compliance checks ─────────────────────────────────────────────────────
+  const complianceSettings = await ComplianceSettings.getGlobalSettings();
+  const complianceResult = await runAllComplianceChecks(
+    contact, campaign, complianceSettings, queuedLogEntry.phoneNumber, tenantDb
+  );
+
+  if (!complianceResult.passed) {
+    const blockedStatus = complianceResult.reason.includes('DNC') ? 'dnc-blocked' : 'compliance-blocked';
+    const details = { reason: complianceResult.reason, complianceType: complianceResult.type };
+
+    queuedLogEntry.status = blockedStatus;
+    queuedLogEntry.twilioCallDetails = details;
+    callLog.status = blockedStatus;
+    callLog.twilioCallDetails = details;
+
+    await Promise.all([queuedLogEntry.save(), callLog.save()]);
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1, contactsCompleted: 1 } });
+    return;
+  }
+
+  // ── Place the call via the provider abstraction (Twilio or Telnyx) ───────────────
+  let callResult;
+  try {
+    // validate provider has credentials — throw early with friendly message
+    const { getProvider } = require('../utils/callProvider');
+    const providerName = await getProvider(tenantDb);
+    console.log(`[Worker] Using provider: ${providerName} for campaign ${campaignId}`);
+  } catch (error) {
+    console.error('[Worker] Provider init error:', error.message);
+    queuedLogEntry.status = 'failed';
+    queuedLogEntry.twilioCallDetails = { error: error.message };
+    callLog.status = 'failed';
+    await Promise.all([queuedLogEntry.save(), callLog.save()]);
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1, contactsCompleted: 1 } });
+    return;
+  }
+
+  try {
+    queuedLogEntry.status = 'dialing';
+    queuedLogEntry.lastAttemptAt = Date.now();
+    queuedLogEntry.attemptCount = (queuedLogEntry.attemptCount || 0) + 1;
+    await queuedLogEntry.save();
+
+    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
+    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+    const ivrUrl = `${baseUrl}/api/dialer/outbound-ivr` +
+      `?customerPhoneNumber=${encodeURIComponent(queuedLogEntry.phoneNumber)}` +
+      `&twilioCallerId=${encodeURIComponent(queuedLogEntry.callerId)}` +
+      `&campaignId=${encodeURIComponent(campaignId)}` +
+      `&contactId=${encodeURIComponent(contact._id)}` +
+      `&tenantId=${encodeURIComponent(tenantId)}`;
+
+    const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const amdCallbackUrl    = `${baseUrl}/api/dialer/amd-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const recCallbackUrl    = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+
+    // ── Provider-agnostic call creation ─────────────────────────────────
+    const call = await makeCall(tenantDb, {
+      to:                     queuedLogEntry.phoneNumber,
+      from:                   queuedLogEntry.callerId,
+      url:                    ivrUrl,
+      statusCallback:         statusCallbackUrl,
+      recordingStatusCallback: recCallbackUrl,
+      record:                 true,
+      machineDetection:       'DetectMessageEnd',
+      asyncAmdStatusCallback: amdCallbackUrl,
+    });
+
+    queuedLogEntry.callSid = call.sid;
+    queuedLogEntry.lastDialedAt = new Date();
+    queuedLogEntry.dialCount = (queuedLogEntry.dialCount || 0) + 1;
+    callLog.callSid = call.sid;
+    callLog.status = 'dialing';
+
+    const { BulkvsNumber, TwilioNumber, TelnyxNumber } = getModels(tenantDb);
+    const callerIdNum = queuedLogEntry.callerId;
+
+    await Promise.all([
+      queuedLogEntry.save(),
+      callLog.save(),
+      BulkvsNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
+      TwilioNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
+      TelnyxNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
+    ]);
+
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1 } });
+
+  } catch (error) {
+    console.error(`[Worker] Call failed to ${queuedLogEntry.phoneNumber}:`, error.message);
+    queuedLogEntry.status = 'failed';
+    queuedLogEntry.twilioCallDetails = { error: error.message };
+    callLog.status = 'failed';
+    await Promise.all([queuedLogEntry.save(), callLog.save()]);
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1, contactsCompleted: 1 } });
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  SERVER BOOT — restart workers for running campaigns
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/**
+ * On server boot, scans all known tenant databases for campaigns with status
+ * 'running' and restarts their workers.
+ *
+ * tenantIds come from connectionManager's _knownTenants set (already populated
+ * if tenants connected before the last restart) or from a future TenantRegistry
+ * collection. For now, we use getConnectionHealth().tenantDbs.
+ */
+exports.startActiveCampaignWorkersOnBoot = async () => {
+  try {
+    const { tenantDbs } = getConnectionHealth();
+    console.log(`[Boot] Checking ${tenantDbs.length} tenant databases for running campaigns...`);
+
+    for (const dbName of tenantDbs) {
+      // dbName format: "tenant_<adminId>"
+      const tenantId = dbName.replace(/^tenant_/, '');
+      try {
+        const tenantDb = getTenantDb(tenantId);
+        const { Campaign } = getModels(tenantDb);
+        const runningCampaigns = await Campaign.find({ status: 'running' }).lean();
+
+        for (const campaign of runningCampaigns) {
+          const campaignIdStr = campaign._id.toString();
+          campaignTenantMap.set(campaignIdStr, tenantId);
+          await startDialerWorkerForCampaign(campaignIdStr, tenantId);
+        }
+
+        if (runningCampaigns.length > 0) {
+          console.log(`[Boot] Tenant "${tenantId}": Restarted ${runningCampaigns.length} campaign worker(s).`);
+        }
+      } catch (err) {
+        console.error(`[Boot] Failed to check tenant "${tenantId}":`, err.message);
+      }
+    }
+  } catch (error) {
+    console.error('[Boot] Error starting campaign workers on boot:', error);
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  CONTACT NUMBER USAGE ANALYTICS (per-tenant)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/**
+ * GET /api/dialer/number-usage
+ * Returns per-phone-number dial statistics for this tenant.
+ * Query params:
+ *   ?phoneNumber  — filter to a specific number
+ *   ?days=180     — return numbers dialed within last N days (default: all)
+ *   ?sort=count|recent  — sort by dialCount desc or lastDialedAt desc (default: recent)
+ *   ?page, ?limit — pagination (default limit 50)
+ */
+exports.getNumberUsage = async (req, res) => {
+  try {
+    const { VoiceDialerLog, Campaign } = getModels(req.tenantDb);
+
+    const page = Math.max(1, parseInt(req.query.page || '1', 10));
+    const limit = Math.min(200, parseInt(req.query.limit || '50', 10));
+    const skip = (page - 1) * limit;
+    const sortField = req.query.sort === 'count' ? 'dialCount' : 'lastDialedAt';
+    const days = req.query.days ? parseInt(req.query.days, 10) : null;
+    const phoneFilter = req.query.phoneNumber || null;
+
+    // Build match
+    const match = {};
+    if (phoneFilter) match.phoneNumber = phoneFilter;
+    if (days) {
+      const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+      match.lastDialedAt = { $gte: cutoff };
+    }
+
+    // Aggregate: group by phoneNumber, sum dialCount, get last campaign info
+    const [results, total] = await Promise.all([
+      VoiceDialerLog.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: '$phoneNumber',
+            dialCount: { $sum: '$dialCount' },
+            lastDialedAt: { $max: '$lastDialedAt' },
+            campaigns: { $addToSet: '$campaignId' },
+            statuses: { $addToSet: '$status' },
+          }
+        },
+        { $sort: { [sortField === 'dialCount' ? 'dialCount' : 'lastDialedAt']: -1 } },
+        { $skip: skip },
+        { $limit: limit },
+        {
+          $project: {
+            phoneNumber: '$_id',
+            dialCount: 1,
+            lastDialedAt: 1,
+            campaigns: 1,
+            statuses: 1,
+            _id: 0,
+          }
+        },
+      ]),
+      VoiceDialerLog.countDocuments(match),
+    ]);
+
+    res.status(200).json({
+      message: 'Number usage data retrieved.',
+      total,
+      page,
+      totalPages: Math.ceil(total / limit),
+      data: results,
+    });
+  } catch (error) {
+    console.error('[Dialer] getNumberUsage error:', error.message);
+    res.status(500).json({ message: 'Server error fetching number usage.', error: error.message });
+  }
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  AMD CALLBACK  — Async Answering Machine Detection
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//
+//  Twilio fires this AFTER DetectMessageEnd when it knows if it's a machine.
+//  AnsweredBy values: human | machine_start | machine_end_beep |
+//                    machine_end_silence | fax | unknown
+//
+//  Strategy:
+//  - machine_end_beep / machine_end_silence → voicemail detected after beep.
+//    Redirect the live call to play the voicemail MP3 then hang up.
+//  - human / unknown → IVR gather already running, do nothing.
+//
+// @route   POST /api/dialer/amd-callback
+// @access  Public (Twilio webhook)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+exports.amdCallback = async (req, res) => {
+  const { AnsweredBy, CallSid } = req.body;
+  const tenantId = req.query.tenantId;
+
+  console.log(`[AMD] CallSid=${CallSid}, AnsweredBy=${AnsweredBy}, Tenant=${tenantId}`);
+
+  // Only act on confirmed machine-after-beep — this means the voicemail greeting
+  // has finished and the beep has played. Safe to drop our voicemail now.
+  const isMachineAfterBeep = ['machine_end_beep', 'machine_end_silence'].includes(AnsweredBy);
+
+  if (!isMachineAfterBeep || !tenantId || !CallSid) {
+    // Human or unknown — IVR gather is already playing. Nothing to do.
+    return res.status(204).send();
+  }
+
+  try {
+    const tenantDb = getTenantDb(tenantId);
+    const { VoiceDialerLog, CallLog } = getModels(tenantDb);
+
+    // Find the campaign via the call SID to get the voicemail URL
+    const logEntry = await VoiceDialerLog.findOne({ callSid: CallSid })
+      .populate({ path: 'campaignId', select: 'voicemailUrl' })
+      .lean();
+
+    const voicemailUrl = logEntry?.campaignId?.voicemailUrl;
+    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
+    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+
+    if (!voicemailUrl) {
+      // No voicemail configured for this campaign — just hang up politely
+      console.log(`[AMD] No voicemail URL for campaign of call ${CallSid}. Hanging up.`);
+
+      // Redirect call to hang up
+      await updateCall(tenantDb, CallSid, '<Response><Hangup/></Response>');
+
+      // Mark as voicemail-no-message in logs
+      await Promise.all([
+        VoiceDialerLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
+        CallLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
+      ]).catch(() => {});
+
+      return res.status(204).send();
+    }
+
+    // Build absolute MP3 URL Twilio can fetch
+    const filename = voicemailUrl.startsWith('http')
+      ? (() => { try { return new URL(voicemailUrl).pathname; } catch { return voicemailUrl; } })()
+      : voicemailUrl;
+    const filenameOnly = filename.split('/').pop();
+    const mp3Url = `${baseUrl}/api/upload/play/${filenameOnly}`;
+
+    // Redirect the live call to play the voicemail then hang up
+    await updateCall(tenantDb, CallSid, `<Response><Play>${mp3Url}</Play><Hangup/></Response>`);
+
+    console.log(`[AMD] Voicemail dropped for ${CallSid}: ${mp3Url}`);
+
+    // Update both logs to reflect voicemail was left
+    await Promise.all([
+      VoiceDialerLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-left' }),
+      CallLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-left' }),
+    ]).catch((err) => console.error('[AMD] Log update failed:', err.message));
+
+  } catch (err) {
+    console.error(`[AMD] Error handling AMD callback for ${CallSid}:`, err.message);
+  }
+
+  res.status(204).send();
+};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  MANUAL DIALER
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/**
+ * POST /api/dialer/manual-call
+ * Place a single ad-hoc call from the admin/agent UI.
+ * Body: { toNumber, callerId, contactId? }
+ * Saves a CallLog with callType:'manual' — visible in Call Logs with tag.
+ */
+exports.manualCall = async (req, res) => {
+  const { toNumber, callerId, contactId, provider } = req.body;
+
+  if (!toNumber || !callerId) {
+    return res.status(400).json({ message: 'toNumber and callerId are required.' });
+  }
+
+  const normalizedTo = normalizePhoneNumber(toNumber);
+  if (!normalizedTo) {
+    return res.status(400).json({ message: 'Invalid phone number format. Use E.164 or 10-digit US format.' });
+  }
+
+  const tenantId = req.tenantId;
+  const tenantDb = req.tenantDb;
+
+  try {
+    const { CallLog, DNCContact } = getModels(tenantDb);
+
+    // DNC check
+    const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    if (dncEntry) {
+      return res.status(403).json({ message: 'This number is on the DNC list and cannot be called.' });
+    }
+
+    // Place call via provider abstraction
+    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
+    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+    const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const recCallbackUrl    = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+
+    const call = await makeCall(tenantDb, {
+      to:                     normalizedTo,
+      from:                   callerId,
+      provider:               provider,
+      twiml:                  '<Response><Say voice="Polly.Amy">Connecting your call, please wait.</Say><Pause length="60"/></Response>',
+      statusCallback:         statusCallbackUrl,
+      recordingStatusCallback: recCallbackUrl,
+      record:                 true,
+    });
+
+    // Log with callType: 'manual' so it's filterable in Call Logs
+    const callLog = await CallLog.create({
+      campaignId:  null,
+      contactId:   contactId || null,
+      phoneNumber: normalizedTo,
+      callSid:     call.sid,
+      status:      'dialing',
+      to:          normalizedTo,
+      from:        callerId,
+      callType:    'manual',
+      agentId:     req.user?._id || null,
+    });
+
+    res.status(201).json({
+      message:   'Manual call initiated.',
+      callSid:   call.sid,
+      status:    call.status,
+      callLogId: callLog._id,
+    });
+
+  } catch (err) {
+    console.error('[ManualCall] Error:', err.message);
+    res.status(500).json({ message: 'Failed to place manual call.', error: err.message });
+  }
+};
