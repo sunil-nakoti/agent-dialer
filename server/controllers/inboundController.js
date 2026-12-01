@@ -25,7 +25,8 @@
 const Twilio = require('twilio');
 const { getTenantDb } = require('../db/connectionManager');
 const { getModels } = require('../models/tenantModels');
-const agentSimService = require('../services/agentSimulatorService');
+// [Hydrogen 4] Exact Services/ case for Linux compatibility (Original: require('../services/agentSimulatorService'))
+const agentSimService = require('../Services/agentSimulatorService');
 
 // ─── handleInboundCall ────────────────────────────────────────────────────────
 // @route   POST /api/inbound/handle

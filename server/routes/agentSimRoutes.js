@@ -14,7 +14,8 @@ const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { tenantMiddleware } = require('../middleware/tenantMiddleware');
 // const { getTenantDb } = require('../db/connectionManager');
-const { getAgents, testConnection, getAgentSimulatorConfig } = require('../services/agentSimulatorService');
+// [Hydrogen 4] Exact Services/ case for Linux compatibility (Original: require('../services/agentSimulatorService'))
+const { getAgents, testConnection, getAgentSimulatorConfig } = require('../Services/agentSimulatorService');
 const { getModels } = require('../models/tenantModels');
 
 /**

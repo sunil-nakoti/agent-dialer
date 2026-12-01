@@ -39,8 +39,8 @@ const { getModels } = require('../models/tenantModels');
 const { getTwilioSettings } = require('../utils/twilioService');
 const { makeCall, fetchCallDetails, updateCall } = require('../utils/callProvider');
 const { runAllComplianceChecks } = require('../utils/compliance');
-// [Hydrogen 4] Added missing Agent Simulator service import for outbound IVR AI routing
-const agentSimService = require('../services/agentSimulatorService');
+// [Hydrogen 4] Added missing Agent Simulator service import for outbound IVR AI routing (exact Services/ case for Linux)
+const agentSimService = require('../Services/agentSimulatorService');
 
 // ─── In-memory maps ───────────────────────────────────────────────────────────
 // campaignId → intervalId (worker timer)
