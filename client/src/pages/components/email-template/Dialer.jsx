@@ -4,6 +4,7 @@ import apiClient from "../../../utils/apiClient";
 import { toast } from "react-toastify";
 import "@/css/AutoDialer.css";
 import { useNavigate } from "react-router-dom";
+import AgentSimulatorCampaignSelector from "@/components/AgentSimulatorCampaignSelector";
 import CountryPrefixSelect from "../../../components/CountryPrefixSelect";
 
 // Assume you have a way to get the current user's role and ID.
