@@ -153,6 +153,8 @@ const campaignSchema = new mongoose.Schema({
   // Agent Simulator AI agent override
   agentSimEnabled: { type: Boolean, default: false },
   agentSimAgentId: { type: String, default: null },
+  // [Hydrogen 4] Selectable dialing prefix ('auto' = Contact.countryCode with +1 fallback, or explicit '+1', '+91', etc.)
+  defaultCountryCode: { type: String, trim: true, default: 'auto' },
 });
 campaignSchema.pre('save', function (next) { this.updatedAt = Date.now(); next(); });
 
@@ -228,6 +230,8 @@ const contactSchema = new mongoose.Schema({
   state:           { type: String, trim: true },
   zip:             { type: String, trim: true },
   isDNC:           { type: Boolean, default: false },
+  // [Hydrogen 4] Preserves per-contact country prefix while keeping phone1/2/3 cleanly in 10-digit format
+  countryCode:     { type: String, trim: true, default: '+1' },
   timeZone:        { type: String, default: 'America/New_York' },
   groups: [{ type: mongoose.Schema.Types.ObjectId, ref: 'ContactGroup' }],
   createdAt:       { type: Date, default: Date.now },

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Upload, Check, ArrowRight, RotateCcw, ChevronUp } from "lucide-react";
 import Swal from "sweetalert2";
 import "@/css/ImportContactModal.css";
+import CountryPrefixSelect from "../../../components/CountryPrefixSelect";
 
 const ImportContactModal = ({ isOpen, onClose }) => {
   const [currentStep, setCurrentStep] = useState(1);
@@ -29,6 +30,8 @@ const ImportContactModal = ({ isOpen, onClose }) => {
   const [selectedExistingGroupId, setSelectedExistingGroupId] = useState("");
   // Tracks live progress from the async job (percent, imported count, etc.)
   const [importProgress, setImportProgress] = useState(null);
+  // [Hydrogen 4] Selectable phone country prefix on CSV upload (default '+1'; phones stay 10-digit for other tabs)
+  const [defaultCountryCode, setDefaultCountryCode] = useState("+1");
 
 
   const fieldMappings = {
@@ -207,7 +210,8 @@ const ImportContactModal = ({ isOpen, onClose }) => {
           groupDescription: groupOption === 'create' ? groupDescription : '',
           existingGroupId: groupOption === 'existing' ? selectedExistingGroupId : ''
         },
-        fileName: file.name
+        fileName: file.name,
+        defaultCountryCode, // [Hydrogen 4] Passed to CSV importer to store per-contact countryCode & timezone without breaking 10-digit phones
       };
 
       const formData = new FormData();
@@ -519,6 +523,21 @@ const ImportContactModal = ({ isOpen, onClose }) => {
             )}
 
             <div className="mapping-section">
+              {/* [Hydrogen 4] Country Phone Prefix selector for CSV import */}
+              <div style={{ padding: '12px 14px', marginBottom: 14, borderRadius: 8, background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.25)' }}>
+                <label htmlFor="import-country-prefix" style={{ display: 'block', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
+                  Default Phone Country Prefix
+                </label>
+                <CountryPrefixSelect
+                  id="import-country-prefix"
+                  value={defaultCountryCode}
+                  onChange={setDefaultCountryCode}
+                  className="mapping-select"
+                />
+                <div style={{ fontSize: 11.5, marginTop: 6, opacity: 0.75 }}>
+                  Supports 10-digit numbers or +country numbers (e.g. +91...). Contacts keep their 10-digit format for all other tabs while saving this prefix &amp; timezone for dialing.
+                </div>
+              </div>
               {previewData.columns.map((column, index) => {
                 const sampleValue = previewData.data.length > 0 ? previewData.data[0][column] : '';
                 return (
@@ -566,6 +585,7 @@ const ImportContactModal = ({ isOpen, onClose }) => {
               {[
                 { label: "File Name", value: file ? file.name : "sample.csv" },
                 { label: "Total Records", value: previewData.data.length },
+                { label: "Country Prefix", value: defaultCountryCode },
                 { label: "Mapped Columns", value: `${Object.keys(mappings).length} of ${previewData.columns.length}` },
                 {
                   label: "Validation Status",

@@ -100,6 +100,12 @@ const CampaignSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+  // [Hydrogen 4] Dialing prefix ('auto' = Contact.countryCode / fallback +1, or explicit '+1', '+91', etc.)
+  defaultCountryCode: {
+    type: String,
+    trim: true,
+    default: 'auto',
+  },
 });
 
 CampaignSchema.pre('save', function (next) {

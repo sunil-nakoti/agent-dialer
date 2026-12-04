@@ -5,17 +5,63 @@ const { getModels }  = require('../models/tenantModels');
 const csv            = require('csv-parser');
 const { Readable }   = require('stream');
 const importQueue    = require('../utils/importQueue');
+// [Hydrogen 4] Multi-country phone & timezone helper (keeps phone1/2/3 in 10-digit format for existing tabs)
+const { sanitizeCountryPrefix, getDefaultTimezoneForPrefix, parseImportPhone } = require('../utils/phoneNumberUtil');
 
 
-// Helper function for phone number validation and normalization
-const normalizePhoneNumber = (phoneNumberString) => {
-    if (!phoneNumberString) return null;
+// [Hydrogen 4] Original 10-digit-only helper rejected +91 / international numbers and saved no countryCode:
+// const normalizePhoneNumber = (phoneNumberString) => {
+//     if (!phoneNumberString) return null;
+//     const digitsOnly = phoneNumberString.replace(/\D/g, '');
+//     if (digitsOnly.length === 10) {
+//         return digitsOnly;
+//     }
+//     return null;
+// };
+const mapCsvRowToContact = (data, mappings, contactGroup, defaultPrefix = '+1') => {
+    const contactData = {};
+    let failReason = '';
+    let resolvedCountryCode = null;
 
-    const digitsOnly = phoneNumberString.replace(/\D/g, '');
-    if (digitsOnly.length === 10) {
-        return digitsOnly;
+    Object.keys(data).forEach(column => {
+        const mappedField = mappings[column];
+        if (!mappedField || mappedField === '') return;
+
+        if (['phone1', 'phone2', 'phone3'].includes(mappedField)) {
+            const orig = data[column];
+            const parsed = parseImportPhone(orig, defaultPrefix);
+
+            if (mappedField === 'phone1') {
+                if (orig && !parsed) {
+                    failReason = `Invalid phone1 format: "${orig}"`;
+                } else if (parsed) {
+                    contactData.phone1 = parsed.phone;
+                    resolvedCountryCode = resolvedCountryCode || parsed.countryCode;
+                }
+            } else {
+                contactData[mappedField] = parsed ? parsed.phone : null;
+                if (parsed && !resolvedCountryCode) resolvedCountryCode = parsed.countryCode;
+            }
+        } else {
+            contactData[mappedField] = data[column];
+        }
+    });
+
+    if (!failReason && !contactData.firstName) {
+        failReason = 'Missing required field: firstName';
     }
-    return null;
+    if (failReason) {
+        return { error: failReason };
+    }
+
+    const effectiveCountry = resolvedCountryCode || defaultPrefix;
+    contactData.countryCode = effectiveCountry;
+    if (!contactData.timeZone || !String(contactData.timeZone).trim()) {
+        contactData.timeZone = getDefaultTimezoneForPrefix(effectiveCountry);
+    }
+    contactData.isDNC = false;
+    contactData.groups = contactGroup ? [contactGroup._id] : [];
+    return { contactData };
 };
 
 // ============================================================
@@ -98,7 +144,8 @@ exports.importContacts = async (req, res) => {
 
         const { Contact, ContactGroup } = getModels(req.tenantDb);
         const importConfig = JSON.parse(req.body.importConfig);
-        const { mappings, groupInfo } = importConfig;
+        const { mappings, groupInfo, defaultCountryCode } = importConfig;
+        const selectedPrefix = sanitizeCountryPrefix(defaultCountryCode, '+1', false);
 
         let contactGroup;
         if (groupInfo.option === 'create' && groupInfo.newGroupName) {
@@ -182,68 +229,19 @@ exports.importContacts = async (req, res) => {
             stream
                 .pipe(csv())
                 .on('data', (data) => {
-                    // ─────────────────────────────────────────
-                    // THIS IS NOW SYNCHRONOUS — no async/await here!
-                    // We just build the contact object and push to pendingBatch.
-                    // ─────────────────────────────────────────
-
-                    const contactData = {};
-                    let recordFailed = false;
-                    let failReason = '';
-
-                    // Map CSV columns to our Contact model fields
-                    Object.keys(data).forEach(column => {
-                        const mappedField = mappings[column];
-                        if (mappedField && mappedField !== '') {
-                            if (['phone1', 'phone2', 'phone3'].includes(mappedField)) {
-                                const originalPhoneValue = data[column];
-                                const normalizedPhone = normalizePhoneNumber(originalPhoneValue);
-
-                                if (mappedField === 'phone1') {
-                                    if (originalPhoneValue && !normalizedPhone) {
-                                        recordFailed = true;
-                                        failReason = `Invalid phone1 format: "${originalPhoneValue}"`;
-                                    } else {
-                                        contactData[mappedField] = normalizedPhone;
-                                    }
-                                } else {
-                                    // phone2, phone3: invalid phone just becomes null (not fatal)
-                                    contactData[mappedField] = normalizedPhone || null;
-                                }
-                            } else {
-                                contactData[mappedField] = data[column];
-                            }
-                        }
-                    });
-
-                    // firstName is required — skip this row if missing
-                    if (!contactData.firstName) {
-                        recordFailed = true;
-                        failReason = 'Missing required field: firstName';
-                    }
-
-                    if (recordFailed) {
+                    // [Hydrogen 4] Preserves 10-digit phone1/2/3 while storing countryCode (+1, +91, etc.) & smart timeZone
+                    const { contactData, error: failReason } = mapCsvRowToContact(data, mappings, contactGroup, selectedPrefix);
+                    if (failReason) {
                         failedRecords.push({ data, reason: failReason });
-                        return;  // skip this row, move to next
+                        return;
                     }
 
-                    // Attach group and defaults
-                    contactData.isDNC = false;
-                    contactData.groups = contactGroup ? [contactGroup._id] : [];
-
-                    // Push the ready contact object into our pending batch
                     pendingBatch.push(contactData);
 
-                    // ─────────────────────────────────────────
-                    // BATCH FLUSH TRIGGER:
-                    // Once we've collected BATCH_SIZE rows, fire insertMany()
-                    // We capture the Promise in batchPromises[] so we can
-                    // wait for all of them to finish at the end.
-                    // ─────────────────────────────────────────
                     if (pendingBatch.length >= BATCH_SIZE) {
-                        const batchToSend = pendingBatch;  // capture current batch
-                        pendingBatch = [];                  // reset for next batch immediately
-                        batchPromises.push(flushBatch(batchToSend));  // fire & continue
+                        const batchToSend = pendingBatch;
+                        pendingBatch = [];
+                        batchPromises.push(flushBatch(batchToSend));
                     }
                 })
                 .on('end', async () => {
@@ -507,7 +505,8 @@ exports.importContactsAsync = async (req, res) => {
         const { Contact, ContactGroup } = getModels(tenantDb);
 
         const importConfig = JSON.parse(req.body.importConfig);
-        const { mappings, groupInfo } = importConfig;
+        const { mappings, groupInfo, defaultCountryCode } = importConfig;
+        const selectedPrefix = sanitizeCountryPrefix(defaultCountryCode, '+1', false);
 
         let contactGroup;
         if (groupInfo.option === 'create' && groupInfo.newGroupName) {
@@ -570,34 +569,9 @@ exports.importContactsAsync = async (req, res) => {
 
                     stream.pipe(csv())
                         .on('data', (data) => {
-                            const contactData = {};
-                            let recordFailed = false;
-                            let failReason = '';
+                            const { contactData, error: failReason } = mapCsvRowToContact(data, mappings, contactGroup, selectedPrefix);
+                            if (failReason) { failedRecords.push({ data, reason: failReason }); return; }
 
-                            Object.keys(data).forEach(column => {
-                                const mappedField = mappings[column];
-                                if (mappedField && mappedField !== '') {
-                                    if (['phone1', 'phone2', 'phone3'].includes(mappedField)) {
-                                        const orig = data[column];
-                                        const normalized = normalizePhoneNumber(orig);
-                                        if (mappedField === 'phone1') {
-                                            if (orig && !normalized) { recordFailed = true; failReason = `Invalid phone1: "${orig}"`; }
-                                            else { contactData[mappedField] = normalized; }
-                                        } else {
-                                            contactData[mappedField] = normalized || null;
-                                        }
-                                    } else {
-                                        contactData[mappedField] = data[column];
-                                    }
-                                }
-                            });
-
-                            if (!contactData.firstName) { recordFailed = true; failReason = 'Missing firstName'; }
-
-                            if (recordFailed) { failedRecords.push({ data, reason: failReason }); return; }
-
-                            contactData.isDNC = false;
-                            contactData.groups = contactGroup ? [contactGroup._id] : [];
                             pendingBatch.push(contactData);
 
                             if (pendingBatch.length >= BATCH_SIZE) {

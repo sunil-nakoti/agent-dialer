@@ -6,6 +6,8 @@ import { Device } from '@twilio/voice-sdk';
 import apiClient from '../../utils/apiClient';
 import { toast } from 'react-toastify';
 import '@/css/AutoDialer.css';
+import CountryPrefixSelect from '../../components/CountryPrefixSelect';
+import { applyCountryPrefix } from '../../utils/countryPrefixes';
 
 export default function ManualDialer() {
   const [callerIds, setCallerIds]         = useState([]);
@@ -21,6 +23,7 @@ export default function ManualDialer() {
 
   // [Hydrogen 4] Direct Talk Mode ('browser' = WebRTC mic in browser | 'bridge' = call my phone first)
   const [dialMode, setDialMode]           = useState('browser');
+  const [countryPrefix, setCountryPrefix] = useState(() => localStorage.getItem('novadial_manual_prefix') || '+1');
   const [bridgeNumber, setBridgeNumber]   = useState(() => localStorage.getItem('novadial_manual_bridge_phone') || '');
   const [voiceSupport, setVoiceSupport]   = useState({ checked: false, supported: false, reason: '' });
   const [callState, setCallState]         = useState('idle'); // 'idle' | 'connecting' | 'ringing' | 'connected'
@@ -42,10 +45,14 @@ export default function ManualDialer() {
 
   const LIMIT = 20;
 
-  // [Hydrogen 4] Persist bridge phone number locally for fast repeat dialing
+  // [Hydrogen 4] Persist bridge phone number & manual country prefix locally for fast repeat dialing
   const handleBridgePhoneChange = (val) => {
     setBridgeNumber(val);
     localStorage.setItem('novadial_manual_bridge_phone', val);
+  };
+  const handlePrefixChange = (val) => {
+    setCountryPrefix(val);
+    localStorage.setItem('novadial_manual_prefix', val);
   };
 
   // [Hydrogen 4] Format live browser call duration MM:SS
@@ -281,11 +288,13 @@ export default function ManualDialer() {
       toast.error('Please select a Caller ID.');
       return;
     }
-    const dest = toNumber.trim();
-    if (!dest) {
+    const rawDest = toNumber.trim();
+    if (!rawDest) {
       toast.error('Please enter a Destination Number.');
       return;
     }
+    // [Hydrogen 4] Apply selected country prefix (+1 default, +91, etc.) unless user already entered '+'
+    const dest = applyCountryPrefix(rawDest, countryPrefix);
 
     setResult(null);
     setLoading(true);
@@ -377,10 +386,12 @@ export default function ManualDialer() {
       //   callerId,
       //   provider,
       // });
+      const formattedBridge = applyCountryPrefix(bridgeNumber.trim(), countryPrefix);
       const res = await apiClient.post('/api/dialer/manual-call', {
         toNumber: dest,
         callerId,
-        bridgeNumber: bridgeNumber.trim(),
+        bridgeNumber: formattedBridge,
+        countryCode: countryPrefix,
         provider,
       });
       setResult(res.data);
@@ -659,13 +670,26 @@ export default function ManualDialer() {
 
             <form onSubmit={handleCall}>
               <div className="form-group">
+                <label htmlFor="manual-country-prefix">Default Country Prefix</label>
+                <CountryPrefixSelect
+                  id="manual-country-prefix"
+                  value={countryPrefix}
+                  onChange={handlePrefixChange}
+                  className="form-control"
+                />
+                <small style={{ display: 'block', marginTop: 4, fontSize: 11.5, color: 'var(--light-text-color)' }}>
+                  Applied when entering a 10-digit number without a leading &quot;+&quot;.
+                </small>
+              </div>
+
+              <div className="form-group">
                 <label htmlFor="manual-to-number">Destination Number (Friend / Contact)</label>
                 <input
                   id="manual-to-number"
                   type="tel"
                   value={toNumber}
                   onChange={e => setToNumber(e.target.value)}
-                  placeholder="+12025551234 or 2025551234"
+                  placeholder={countryPrefix === '+91' ? '+919876543210 or 9876543210' : '+12025551234 or 2025551234'}
                   required
                   className="form-control"
                 />

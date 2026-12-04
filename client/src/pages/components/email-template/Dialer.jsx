@@ -4,6 +4,7 @@ import apiClient from "../../../utils/apiClient";
 import { toast } from "react-toastify";
 import "@/css/AutoDialer.css";
 import { useNavigate } from "react-router-dom";
+import CountryPrefixSelect from "../../../components/CountryPrefixSelect";
 
 // Assume you have a way to get the current user's role and ID.
 const getCurrentUser = () => {
@@ -15,9 +16,9 @@ export default function AutoDialer() {
   const [callsPerMinute, setCallsPerMinute] = useState(10);
   const [campaigns, setCampaigns] = useState([]);
   const [contactGroups, setContactGroups] = useState([]);
-  const [allTwilioNumbers,  setAllTwilioNumbers]  = useState([]);
-  const [allBulkvsNumbers,  setAllBulkvsNumbers]  = useState([]); // BulkVS active caller IDs
-  const [allTelnyxNumbers,  setAllTelnyxNumbers]  = useState([]); // Telnyx caller IDs
+  const [allTwilioNumbers, setAllTwilioNumbers] = useState([]);
+  const [allBulkvsNumbers, setAllBulkvsNumbers] = useState([]); // BulkVS active caller IDs
+  const [allTelnyxNumbers, setAllTelnyxNumbers] = useState([]); // Telnyx caller IDs
   const [selectedCallerIds, setSelectedCallerIds] = useState([]); // Array for selected caller IDs
   const [agents, setAgents] = useState([]);
   const [newCampaign, setNewCampaign] = useState({
@@ -25,14 +26,16 @@ export default function AutoDialer() {
     contactGroup: "",
     callerIds: [],
     assignedAgentId: "auto",
-    connectMode:      "ivr",
+    connectMode: "ivr",
     agentConnectMode: "assigned",
     callsPerMinute: 10,
     voicemailUrl: "",
     pressOneForwardTo: "",
-    pressOneLabel: "our agent",
+    pressOneLabel: "our agent",
+
     agentSimEnabled: false,
     agentSimAgentId: "",
+    defaultCountryCode: "auto", // [Hydrogen 4] 'auto' uses Contact's uploaded prefix (fallback +1), or force '+1' / '+91' / custom
   });
   const [rangeFrom, setRangeFrom] = useState(1);
   const [rangeTo, setRangeTo] = useState(100);
@@ -134,7 +137,7 @@ export default function AutoDialer() {
       } else if (currentAgentId) {
         agentsToDisplay = fetchedAgents.filter(agent => agent._id === currentAgentId);
         if (agentsToDisplay.length > 0) {
-            setNewCampaign(prev => ({ ...prev, assignedAgentId: agentsToDisplay[0]._id }));
+          setNewCampaign(prev => ({ ...prev, assignedAgentId: agentsToDisplay[0]._id }));
         }
       }
       setAgents(Array.isArray(agentsToDisplay) ? agentsToDisplay : []);
@@ -180,7 +183,7 @@ export default function AutoDialer() {
     fetchBulkvsNumbers();
     fetchTelnyxNumbers();
     if (currentUser._id) {
-        fetchAgents();
+      fetchAgents();
     }
     fetchStats();
 
@@ -210,31 +213,31 @@ export default function AutoDialer() {
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    
+
     if (!file.type.startsWith('audio/') && !file.name.match(/\.(mp3|wav|ogg)$/i)) {
-        toast.error("Please select an audio file (MP3, WAV).");
-        return;
+      toast.error("Please select an audio file (MP3, WAV).");
+      return;
     }
 
     const formData = new FormData();
     formData.append('voicemail', file);
-    
+
     setUploadingMP3(true);
     try {
-        const res = await apiClient.post('/api/upload/voicemail', formData, {
-            headers: { 'Content-Type': 'multipart/form-data' }
-        });
-        setNewCampaign(prev => ({ 
-            ...prev, 
-            voicemailUrl: res.data.url,
-            voicemailFilename: res.data.filename
-        }));
-        toast.success("Voicemail uploaded successfully!");
+      const res = await apiClient.post('/api/upload/voicemail', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      setNewCampaign(prev => ({
+        ...prev,
+        voicemailUrl: res.data.url,
+        voicemailFilename: res.data.filename
+      }));
+      toast.success("Voicemail uploaded successfully!");
     } catch (err) {
-        console.error("Error uploading MP3:", err);
-        toast.error(err.response?.data?.message || "Failed to upload MP3.");
+      console.error("Error uploading MP3:", err);
+      toast.error(err.response?.data?.message || "Failed to upload MP3.");
     } finally {
-        setUploadingMP3(false);
+      setUploadingMP3(false);
     }
   };
 
@@ -252,7 +255,7 @@ export default function AutoDialer() {
   // Bulk add: add all numbers in the given index range (1-based)
   const handleAddRange = () => {
     const from = Math.max(1, parseInt(rangeFrom, 10) || 1);
-    const to   = Math.min(allCallerIdOptions.length, parseInt(rangeTo, 10) || allCallerIdOptions.length);
+    const to = Math.min(allCallerIdOptions.length, parseInt(rangeTo, 10) || allCallerIdOptions.length);
     if (from > to) { toast.warn("Invalid range: 'From' must be ≤ 'To'."); return; }
     const slice = allCallerIdOptions.slice(from - 1, to).map(n => n.phoneNumber);
     const newSet = [...new Set([...selectedCallerIds, ...slice])];
@@ -282,17 +285,17 @@ export default function AutoDialer() {
     setCallsPerMinute(value);
     setNewCampaign((prev) => ({ ...prev, callsPerMinute: value }));
   };
-// NEW useEffect HOOK to update CSS variable
-  useEffect(() => {
-    const slider = document.querySelector(".range-slider");
-    if (slider) {
-      const min = parseInt(slider.min);
-      const max = parseInt(slider.max);
-      const val = parseInt(slider.value);
-      const percentage = ((val - min) / (max - min)) * 100;
-      slider.style.setProperty('--calls-per-minute-percentage', `${percentage}%`);
-    }
-  }, [callsPerMinute]);
+  // NEW useEffect HOOK to update CSS variable
+  useEffect(() => {
+    const slider = document.querySelector(".range-slider");
+    if (slider) {
+      const min = parseInt(slider.min);
+      const max = parseInt(slider.max);
+      const val = parseInt(slider.value);
+      const percentage = ((val - min) / (max - min)) * 100;
+      slider.style.setProperty('--calls-per-minute-percentage', `${percentage}%`);
+    }
+  }, [callsPerMinute]);
 
 
   const handleCreateCampaign = async (e) => {
@@ -329,7 +332,7 @@ export default function AutoDialer() {
         contactGroup: "",
         callerIds: [],
         assignedAgentId: isAdmin ? "auto" : currentAgentId,
-        connectMode:      "ivr",
+        connectMode: "ivr",
         agentConnectMode: "assigned",
         callsPerMinute: 30,
         voicemailUrl: "",
@@ -337,6 +340,7 @@ export default function AutoDialer() {
         pressOneLabel: "our agent",
         agentSimEnabled: false,
         agentSimAgentId: "",
+        defaultCountryCode: "auto",
       });
       setSelectedCallerIds([]); // Reset selected caller IDs in UI
       setCallsPerMinute(30);
@@ -369,8 +373,7 @@ export default function AutoDialer() {
         )
       );
       toast.success(
-        `Campaign ${response.data.campaign.name} ${
-          newStatus === "running" ? "started" : "paused"
+        `Campaign ${response.data.campaign.name} ${newStatus === "running" ? "started" : "paused"
         }.`
       );
     } catch (err) {
@@ -411,9 +414,9 @@ export default function AutoDialer() {
 
   // Merge Twilio + BulkVS + Telnyx numbers into one list; exclude already-selected ones
   const allCallerIdOptions = [
-    ...allTwilioNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Twilio]`,  source: 'twilio'  })),
-    ...allBulkvsNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [BulkVS]`,  source: 'bulkvs'  })),
-    ...allTelnyxNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Telnyx]`,  source: 'telnyx'  })),
+    ...allTwilioNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Twilio]`, source: 'twilio' })),
+    ...allBulkvsNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [BulkVS]`, source: 'bulkvs' })),
+    ...allTelnyxNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Telnyx]`, source: 'telnyx' })),
   ];
   const availableTwilioNumbers = allCallerIdOptions.filter(
     (n) => !selectedCallerIds.includes(n.phoneNumber)
@@ -672,6 +675,23 @@ export default function AutoDialer() {
               </div>
             </div>
 
+            {/* [Hydrogen 4] Selectable Dialing Country Prefix per campaign */}
+            <div className="form-group">
+              <label htmlFor="campaign-country-prefix">Phone Country Prefix</label>
+              <div className="select-wrapper">
+                <CountryPrefixSelect
+                  id="campaign-country-prefix"
+                  value={newCampaign.defaultCountryCode}
+                  onChange={(val) => setNewCampaign((prev) => ({ ...prev, defaultCountryCode: val }))}
+                  includeAuto={true}
+                  autoLabel="Auto — Use Contact Prefix (Default: +1)"
+                />
+              </div>
+              <small style={{ opacity: 0.65, fontSize: 11, display: 'block', marginTop: 4 }}>
+                Uses +1 by default, or honors each contact&apos;s uploaded prefix (+91, etc.). Pick +91 to override older 10-digit lists.
+              </small>
+            </div>
+
             <div className="form-group">
               <label>Assign Agent (Optional)</label>
               <div className="select-wrapper">
@@ -715,16 +735,16 @@ export default function AutoDialer() {
               />
             </div>
 
-            <hr className="my-3"/>
+            <hr className="my-3" />
             <h6 className="mb-2">IVR Voicemail Settings</h6>
-            
+
             <div className="form-group">
               <label>Upload MP3 Voicemail</label>
-              <input 
-                type="file" 
-                accept="audio/*" 
-                className="form-control" 
-                onChange={handleFileUpload} 
+              <input
+                type="file"
+                accept="audio/*"
+                className="form-control"
+                onChange={handleFileUpload}
                 disabled={uploadingMP3}
               />
               {uploadingMP3 && <small className="text-secondary d-block mt-1">Uploading...</small>}
@@ -850,8 +870,8 @@ export default function AutoDialer() {
                 {stats.complianceScore >= 90
                   ? "Excellent"
                   : stats.complianceScore >= 70
-                  ? "Good"
-                  : "Needs Improvement"}{" "}
+                    ? "Good"
+                    : "Needs Improvement"}{" "}
                 compliance score
               </div>
             </div>
@@ -887,14 +907,14 @@ export default function AutoDialer() {
                   <td>
                     {campaign.assignedAgentId?.firstName
                       ? (
-                        <span style={{ display:'inline-flex', alignItems:'center', gap:6 }}>
-                          <span style={{ width:24, height:24, borderRadius:'50%', background:'linear-gradient(135deg,#6c63ff,#00d4aa)', display:'inline-flex', alignItems:'center', justifyContent:'center', color:'#fff', fontSize:10, fontWeight:700, flexShrink:0 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ width: 24, height: 24, borderRadius: '50%', background: 'linear-gradient(135deg,#6c63ff,#00d4aa)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 10, fontWeight: 700, flexShrink: 0 }}>
                             {campaign.assignedAgentId.firstName[0]}{campaign.assignedAgentId.lastName?.[0] || ''}
                           </span>
-                          <span style={{ fontWeight:500 }}>{campaign.assignedAgentId.firstName} {campaign.assignedAgentId.lastName || ''}</span>
+                          <span style={{ fontWeight: 500 }}>{campaign.assignedAgentId.firstName} {campaign.assignedAgentId.lastName || ''}</span>
                         </span>
                       ) : (
-                        <span style={{ color:'#9ca3af', fontSize:12 }}>Admin</span>
+                        <span style={{ color: '#9ca3af', fontSize: 12 }}>Admin</span>
                       )
                     }
                   </td>
@@ -907,9 +927,8 @@ export default function AutoDialer() {
                   </td>
                   <td>
                     <button
-                      className={`control-btn ${
-                        campaign.status === "running" ? "running" : "stopped"
-                      }`}
+                      className={`control-btn ${campaign.status === "running" ? "running" : "stopped"
+                        }`}
                       onClick={() =>
                         handleToggleCampaignStatus(
                           campaign._id,
@@ -932,19 +951,19 @@ export default function AutoDialer() {
                       {(campaign.status === "queued" ||
                         campaign.status === "paused" ||
                         campaign.status === "pending") && (
-                        <button
-                          className="action-btn next"
-                          onClick={() =>
-                            handleToggleCampaignStatus(
-                              campaign._id,
-                              campaign.status
-                            )
-                          }
-                          disabled={loading || campaign.status === "pending"}
-                        >
-                          Start Campaign
-                        </button>
-                      )}
+                          <button
+                            className="action-btn next"
+                            onClick={() =>
+                              handleToggleCampaignStatus(
+                                campaign._id,
+                                campaign.status
+                              )
+                            }
+                            disabled={loading || campaign.status === "pending"}
+                          >
+                            Start Campaign
+                          </button>
+                        )}
                       <button
                         className="action-btn delete"
                         onClick={() => handleDeleteCampaign(campaign._id)}
@@ -992,7 +1011,7 @@ export default function AutoDialer() {
                   try {
                     await apiClient.patch('/api/agents/volume/all', { volume: val });
                     setAgents(prev => prev.map(a => ({ ...a, volume: val })));
-                  } catch {}
+                  } catch { }
                 }}
               />
               <span className="volume-value">{agents[0]?.volume ?? 10}/min</span>
@@ -1014,7 +1033,7 @@ export default function AutoDialer() {
                       setAgents(prev => prev.map(a => a._id === agent._id ? { ...a, volume: val } : a));
                       try {
                         await apiClient.patch(`/api/agents/${agent._id}/volume`, { volume: val });
-                      } catch {}
+                      } catch { }
                     }}
                   />
                   <span className="volume-value">{agent.volume ?? 10}/min</span>
@@ -1027,4 +1046,4 @@ export default function AutoDialer() {
     </div>
   );
 }
-
+

@@ -43,6 +43,7 @@ const { makeCall, fetchCallDetails, updateCall } = require('../utils/callProvide
 const { runAllComplianceChecks } = require('../utils/compliance');
 // [Hydrogen 4] Added missing Agent Simulator service import for outbound IVR AI routing (exact Services/ case for Linux)
 const agentSimService = require('../Services/agentSimulatorService');
+const { sanitizeCountryPrefix, formatForDialing, extractLookupVariants } = require('../utils/phoneNumberUtil'); // [Hydrogen 4] Multi-country dialing prefix helper
 
 // ─── In-memory maps ───────────────────────────────────────────────────────────
 // campaignId → intervalId (worker timer)
@@ -54,14 +55,17 @@ const campaignTenantMap = new Map();
 const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 
 // ─── Normalise phone numbers ──────────────────────────────────────────────────
-const normalizePhoneNumber = (phone) => {
-  if (!phone) return null;
-  const trimmed = phone.trim().replace(/[^\d+]/g, '');
-  if (/^\d{10}$/.test(trimmed)) return `+1${trimmed}`;
-  if (/^1\d{10}$/.test(trimmed)) return `+${trimmed}`;
-  if (/^\+[1-9]\d{7,14}$/.test(trimmed)) return trimmed;
-  return null;
-};
+// [Hydrogen 4] Original hardcoded +1 for all 10-digit numbers:
+// const normalizePhoneNumber = (phone) => {
+//   if (!phone) return null;
+//   const trimmed = phone.trim().replace(/[^\d+]/g, '');
+//   if (/^\d{10}$/.test(trimmed)) return `+1${trimmed}`;
+//   if (/^1\d{10}$/.test(trimmed)) return `+${trimmed}`;
+//   if (/^\+[1-9]\d{7,14}$/.test(trimmed)) return trimmed;
+//   return null;
+// };
+const normalizePhoneNumber = (phone, campaignPrefix = 'auto', contactCountryCode = null) =>
+  formatForDialing(phone, campaignPrefix, contactCountryCode);
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  BACKGROUND CONTACT PROCESSING
@@ -76,17 +80,17 @@ const processContactsInBackground = async (campaignId, contactGroupId, campaignC
     const campaign = await Campaign.findById(campaignId);
     if (!campaign) return console.error(`[Background] Campaign ${campaignId} not found.`);
 
+    const campaignPrefix = campaign.defaultCountryCode || 'auto'; // [Hydrogen 4] Per-campaign prefix (or auto-use contact.countryCode with +1 fallback)
     const BATCH_SIZE = 10000;
     let totalProcessed = 0, totalQueued = 0, totalDNCBlocked = 0, totalInvalidSkipped = 0;
     let callerIdIndex = 0;
 
     // Preload DNC set once
     const dncDocs = await DNCContact.find({}, { phone: 1 }).lean();
+    // [Hydrogen 4] Original used norm.slice(3) assuming +1/+2-digit prefix:
+    // const dncSet = new Set(dncDocs.flatMap(({ phone }) => { const norm = normalizePhoneNumber(phone); return norm ? [norm, norm.slice(3)] : []; }));
     const dncSet = new Set(
-      dncDocs.flatMap(({ phone }) => {
-        const norm = normalizePhoneNumber(phone);
-        return norm ? [norm, norm.slice(3)] : [];
-      })
+      dncDocs.flatMap(({ phone }) => extractLookupVariants(phone))
     );
 
     const totalContactsInGroup = await Contact.countDocuments({ groups: contactGroupId });
@@ -100,7 +104,7 @@ const processContactsInBackground = async (campaignId, contactGroupId, campaignC
       const contactsBatch = await Contact.find(query)
         .sort({ _id: 1 })
         .limit(BATCH_SIZE)
-        .select({ _id: 1, phone1: 1, phone2: 1, phone3: 1 })
+        .select({ _id: 1, phone1: 1, phone2: 1, phone3: 1, countryCode: 1 })
         .lean();
 
       if (!contactsBatch.length) break;
@@ -112,12 +116,13 @@ const processContactsInBackground = async (campaignId, contactGroupId, campaignC
         const uniquePhones = [...new Set([contact.phone1, contact.phone2, contact.phone3].filter(Boolean))];
 
         for (const phone of uniquePhones) {
-          const normalizedPhone = normalizePhoneNumber(phone);
+          const normalizedPhone = formatForDialing(phone, campaignPrefix, contact.countryCode);
           totalProcessed++;
 
           if (!normalizedPhone) { totalInvalidSkipped++; continue; }
 
-          const isOnDNC = dncSet.has(normalizedPhone) || dncSet.has(normalizedPhone.slice(3));
+          // [Hydrogen 4] Original: const isOnDNC = dncSet.has(normalizedPhone) || dncSet.has(normalizedPhone.slice(3));
+          const isOnDNC = extractLookupVariants(normalizedPhone).some((v) => dncSet.has(v));
           const status = isOnDNC ? 'dnc-blocked' : 'queued';
           if (isOnDNC) totalDNCBlocked++; else totalQueued++;
 
@@ -175,8 +180,8 @@ exports.createCampaign = async (req, res) => {
       name, contactGroup, callerIds, assignedAgentId,
       callsPerMinute, voicemailUrl, pressOneForwardTo, pressTwoForwardTo,
       pressOneLabel,
-      // [Hydrogen 4] Accept AI Agent fields when creating a campaign
-      agentSimEnabled, agentSimAgentId,
+      // [Hydrogen 4] Accept AI Agent fields & dialing prefix when creating a campaign
+      agentSimEnabled, agentSimAgentId, defaultCountryCode,
     } = req.body;
 
     if (!name || !contactGroup || !callerIds || !callsPerMinute) {
@@ -232,9 +237,10 @@ exports.createCampaign = async (req, res) => {
       pressOneForwardTo: pressOneForwardTo || null,
       pressTwoForwardTo: pressTwoForwardTo || null,
       pressOneLabel: pressOneLabel || 'our agent',
-      // [Hydrogen 4] Persist Agent Simulator fields on the Campaign document
+      // [Hydrogen 4] Persist Agent Simulator fields & country dialing prefix on the Campaign document
       agentSimEnabled: Boolean(agentSimEnabled),
       agentSimAgentId: agentSimEnabled ? (agentSimAgentId || null) : null,
+      defaultCountryCode: sanitizeCountryPrefix(defaultCountryCode, 'auto', true),
       createdAt: moment().tz('UTC').toDate(),
       updatedAt: moment().tz('UTC').toDate(),
     }).save();
@@ -438,10 +444,15 @@ exports.outboundIvr = async (req, res) => {
       const tenantDb = getTenantDb(tenantId);
       const { Contact, Campaign } = getModels(tenantDb);
 
-      const normalizedPhone = decodedPhone.replace(/\D/g, '').replace(/^1/, '');
-      if (normalizedPhone) {
+      // [Hydrogen 4] Original stripped only US ^1: const normalizedPhone = decodedPhone.replace(/\D/g, '').replace(/^1/, '');
+      const phoneVariants = extractLookupVariants(decodedPhone);
+      if (phoneVariants.length) {
         const contact = await Contact.findOne({
-          $or: [{ phone1: normalizedPhone }, { phone2: normalizedPhone }, { phone3: normalizedPhone }],
+          $or: [
+            { phone1: { $in: phoneVariants } },
+            { phone2: { $in: phoneVariants } },
+            { phone3: { $in: phoneVariants } },
+          ],
         }).select('firstName');
         if (contact?.firstName) firstName = contact.firstName;
       }
@@ -1370,8 +1381,9 @@ exports.manualBrowserTwiml = async (req, res) => {
       return res.status(403).send('<Response><Say>Unauthorized request.</Say><Hangup/></Response>');
     }
 
-    const normalizedTo = normalizePhoneNumber(rawTo);
-    const callerId = normalizePhoneNumber(rawCallerId) || rawCallerId;
+    const reqPrefix = sanitizeCountryPrefix(req.body.countryCode || req.query.countryCode, '+1', false);
+    const normalizedTo = normalizePhoneNumber(rawTo, reqPrefix);
+    const callerId = normalizePhoneNumber(rawCallerId, '+1') || rawCallerId;
     if (!normalizedTo) {
       voiceResponse.say({ voice: 'Polly.Amy' }, 'Invalid destination phone number. Goodbye.');
       voiceResponse.hangup();
@@ -1380,7 +1392,8 @@ exports.manualBrowserTwiml = async (req, res) => {
     }
 
     const { CallLog, DNCContact } = getModels(tenantDb);
-    const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    // [Hydrogen 4] Original used normalizedTo.slice(2): const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    const dncEntry = await DNCContact.findOne({ phone: { $in: extractLookupVariants(normalizedTo) } }).lean();
     if (dncEntry) {
       voiceResponse.say({ voice: 'Polly.Amy' }, 'This number is on the Do Not Call list. Goodbye.');
       voiceResponse.hangup();
@@ -1523,19 +1536,20 @@ exports.manualDialComplete = async (req, res) => {
  * Saves a CallLog with callType:'manual' — visible in Call Logs with tag.
  */
 exports.manualCall = async (req, res) => {
-  // [Hydrogen 4] Added bridgeNumber so manual calls bridge two-way audio to the user's phone
-  const { toNumber, callerId, bridgeNumber, contactId, provider } = req.body;
+  // [Hydrogen 4] Added bridgeNumber & countryCode so manual calls support +1, +91, and international prefixes
+  const { toNumber, callerId, bridgeNumber, contactId, provider, countryCode } = req.body;
 
   if (!toNumber || !callerId) {
     return res.status(400).json({ message: 'toNumber and callerId are required.' });
   }
 
-  const normalizedTo = normalizePhoneNumber(toNumber);
+  const reqPrefix = sanitizeCountryPrefix(countryCode, '+1', false);
+  const normalizedTo = normalizePhoneNumber(toNumber, reqPrefix);
   if (!normalizedTo) {
-    return res.status(400).json({ message: 'Invalid destination number format. Use E.164 or 10-digit US format.' });
+    return res.status(400).json({ message: 'Invalid destination number format. Use E.164 (e.g. +91...) or 10-digit format with a country prefix.' });
   }
 
-  const normalizedBridge = bridgeNumber ? normalizePhoneNumber(bridgeNumber) : null;
+  const normalizedBridge = bridgeNumber ? normalizePhoneNumber(bridgeNumber, reqPrefix) : null;
   if (!normalizedBridge) {
     return res.status(400).json({
       message: 'Please enter Your Phone Number to bridge the call, or switch to Browser Mic mode to talk directly from your browser.',
@@ -1548,8 +1562,9 @@ exports.manualCall = async (req, res) => {
   try {
     const { CallLog, DNCContact } = getModels(tenantDb);
 
-    // DNC check
-    const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    // DNC check (multi-country safe)
+    // [Hydrogen 4] Original: const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    const dncEntry = await DNCContact.findOne({ phone: { $in: extractLookupVariants(normalizedTo) } }).lean();
     if (dncEntry) {
       return res.status(403).json({ message: 'This number is on the DNC list and cannot be called.' });
     }

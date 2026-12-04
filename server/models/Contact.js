@@ -34,6 +34,12 @@ const ContactSchema = new mongoose.Schema({
     type: Boolean,
     default: false, // Indicates if contact is on Do Not Call list
   },
+  // [Hydrogen 4] Per-contact country prefix (phone1/2/3 stay 10-digit compatible)
+  countryCode: {
+    type: String,
+    trim: true,
+    default: '+1',
+  },
   timeZone: {
     type: String,
     default: 'America/New_York', // Default timezone
