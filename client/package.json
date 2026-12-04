@@ -21,6 +21,7 @@
     "@react-jvectormap/core": "^1.0.4",
     "@react-jvectormap/world": "^1.1.2",
     "@tinymce/tinymce-react": "^5.1.1",
+    "@twilio/voice-sdk": "^2.19.1",
     "@yaireo/tagify": "4.17.3",
     "axios": "^1.9.0",
     "bootstrap": "^5.3.3",

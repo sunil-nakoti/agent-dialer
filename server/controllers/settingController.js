@@ -84,6 +84,12 @@ exports.saveSettings = async (req, res) => {
     };
 
     if (settings) {
+      // [Hydrogen 4] Clear cached WebRTC API Key/TwiML App if Twilio Account SID changed
+      if (!isTelnyx && settings.accountSID !== updates.accountSID) {
+        updates.twilioApiKeySid = null;
+        updates.twilioApiKeySecret = null;
+        updates.twilioTwimlAppSid = null;
+      }
       Object.assign(settings, updates);
       await settings.save();
     } else {

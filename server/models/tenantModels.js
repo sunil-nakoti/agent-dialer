@@ -342,10 +342,19 @@ const settingSchema = new mongoose.Schema({
     isEnabled:  { type: Boolean, default: false },
     agentLimit: { type: Number, default: 5 },
   },
+
+  // [Hydrogen 4] Auto-provisioned Twilio Browser Softphone (WebRTC) credentials per tenant
+  twilioApiKeySid:    { type: String, trim: true, default: null },
+  twilioApiKeySecret: { type: String, trim: true, default: null },
+  twilioTwimlAppSid:  { type: String, trim: true, default: null },
 });
 settingSchema.pre('save', function (next) {
   if (this.isModified('authToken') && this.authToken) {
     try { this.authToken = encrypt(this.authToken); } catch (e) { return next(new Error('Failed to encrypt Auth Token.')); }
+  }
+  // [Hydrogen 4] Encrypt Twilio Browser API Key secret at rest
+  if (this.isModified('twilioApiKeySecret') && this.twilioApiKeySecret) {
+    try { this.twilioApiKeySecret = encrypt(this.twilioApiKeySecret); } catch (e) { return next(new Error('Failed to encrypt Twilio API Key Secret.')); }
   }
   this.updatedAt = Date.now();
   next();
@@ -354,11 +363,19 @@ settingSchema.post('findOne', function (doc) {
   if (doc && doc.authToken) {
     try { doc.authToken = decrypt(doc.authToken); } catch { doc.authToken = null; }
   }
+  // [Hydrogen 4]
+  if (doc && doc.twilioApiKeySecret) {
+    try { doc.twilioApiKeySecret = decrypt(doc.twilioApiKeySecret); } catch { doc.twilioApiKeySecret = null; }
+  }
 });
 settingSchema.post('find', function (docs) {
   docs.forEach(doc => {
     if (doc && doc.authToken) {
       try { doc.authToken = decrypt(doc.authToken); } catch { doc.authToken = null; }
+    }
+    // [Hydrogen 4]
+    if (doc && doc.twilioApiKeySecret) {
+      try { doc.twilioApiKeySecret = decrypt(doc.twilioApiKeySecret); } catch { doc.twilioApiKeySecret = null; }
     }
   });
 });

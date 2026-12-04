@@ -1,6 +1,8 @@
 // client/src/pages/dialer/ManualDialer.jsx
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import { Phone, Wifi, WifiOff, RefreshCw, Filter, Search } from 'lucide-react';
+// [Hydrogen 4] Added @twilio/voice-sdk Browser Mic direct talk + My Phone Click-to-Call Bridge
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Phone, PhoneOff, Mic, MicOff, Headphones, Smartphone, Wifi, WifiOff, RefreshCw, Search } from 'lucide-react';
+import { Device } from '@twilio/voice-sdk';
 import apiClient from '../../utils/apiClient';
 import { toast } from 'react-toastify';
 import '@/css/AutoDialer.css';
@@ -17,6 +19,19 @@ export default function ManualDialer() {
   const [page, setPage]                   = useState(1);
   const [totalLogs, setTotalLogs]         = useState(0);
 
+  // [Hydrogen 4] Direct Talk Mode ('browser' = WebRTC mic in browser | 'bridge' = call my phone first)
+  const [dialMode, setDialMode]           = useState('browser');
+  const [bridgeNumber, setBridgeNumber]   = useState(() => localStorage.getItem('novadial_manual_bridge_phone') || '');
+  const [voiceSupport, setVoiceSupport]   = useState({ checked: false, supported: false, reason: '' });
+  const [callState, setCallState]         = useState('idle'); // 'idle' | 'connecting' | 'ringing' | 'connected'
+  const [activeDest, setActiveDest]       = useState('');
+  const [isMuted, setIsMuted]             = useState(false);
+  const [callSeconds, setCallSeconds]     = useState(0);
+
+  const deviceRef     = useRef(null);
+  const activeCallRef = useRef(null);
+  const timerRef      = useRef(null);
+
   // ── Provider Filter state for Caller ID selection ───────────────────────────
   const [providerFilter, setProviderFilter] = useState('all'); // 'all' | 'twilio' | 'telnyx' | 'bulkvs'
   const [searchNumber, setSearchNumber]     = useState('');
@@ -26,6 +41,98 @@ export default function ManualDialer() {
   const [checkingConn, setCheckingConn]     = useState(false);
 
   const LIMIT = 20;
+
+  // [Hydrogen 4] Persist bridge phone number locally for fast repeat dialing
+  const handleBridgePhoneChange = (val) => {
+    setBridgeNumber(val);
+    localStorage.setItem('novadial_manual_bridge_phone', val);
+  };
+
+  // [Hydrogen 4] Format live browser call duration MM:SS
+  const fmtTimer = (secs) => {
+    const m = String(Math.floor(secs / 60)).padStart(2, '0');
+    const s = String(secs % 60).padStart(2, '0');
+    return `${m}:${s}`;
+  };
+
+  const stopBrowserTimer = useCallback(() => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const resetCallUi = useCallback(() => {
+    stopBrowserTimer();
+    activeCallRef.current = null;
+    setCallState('idle');
+    setActiveDest('');
+    setIsMuted(false);
+    setCallSeconds(0);
+    setLoading(false);
+  }, [stopBrowserTimer]);
+
+  // [Hydrogen 4] Load Twilio WebRTC access token so Browser Mic mode can connect live audio
+  const initBrowserVoice = useCallback(async () => {
+    try {
+      const res = await apiClient.get('/api/dialer/voice-token');
+      const data = res.data || {};
+      if (!data.supported || !data.token) {
+        if (deviceRef.current) {
+          deviceRef.current.destroy();
+          deviceRef.current = null;
+        }
+        setVoiceSupport({ checked: true, supported: false, reason: data.reason || 'Browser WebRTC unavailable.' });
+        return null;
+      }
+
+      if (deviceRef.current) {
+        try {
+          deviceRef.current.updateToken(data.token);
+        } catch {
+          deviceRef.current.destroy();
+          deviceRef.current = null;
+        }
+      }
+
+      if (!deviceRef.current) {
+        const dev = new Device(data.token, {
+          closeProtection: true,
+          codecPreferences: ['opus', 'pcmu'],
+        });
+        dev.on('error', (twilioErr) => {
+          console.error('[ManualDialer Device Error]', twilioErr);
+          toast.error(twilioErr?.message || 'Browser audio error');
+        });
+        dev.on('tokenWillExpire', async () => {
+          try {
+            const refreshRes = await apiClient.get('/api/dialer/voice-token');
+            if (refreshRes.data?.token) dev.updateToken(refreshRes.data.token);
+          } catch { /* silent */ }
+        });
+        deviceRef.current = dev;
+      }
+
+      setVoiceSupport({ checked: true, supported: true, reason: '' });
+      return deviceRef.current;
+    } catch (err) {
+      setVoiceSupport({
+        checked: true,
+        supported: false,
+        reason: err.response?.data?.message || 'Could not initialize Browser Mic audio.',
+      });
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    initBrowserVoice();
+    return () => {
+      stopBrowserTimer();
+      try { activeCallRef.current?.disconnect(); } catch {}
+      try { deviceRef.current?.destroy(); } catch {}
+    };
+  }, [initBrowserVoice, stopBrowserTimer]);
 
   // ── Check provider connection ───────────────────────────────────────────────
   const checkConnection = useCallback(async () => {
@@ -174,6 +281,12 @@ export default function ManualDialer() {
       toast.error('Please select a Caller ID.');
       return;
     }
+    const dest = toNumber.trim();
+    if (!dest) {
+      toast.error('Please enter a Destination Number.');
+      return;
+    }
+
     setResult(null);
     setLoading(true);
 
@@ -181,16 +294,100 @@ export default function ManualDialer() {
     const chosenNumber = callerIds.find(c => c.number === callerId);
     const provider = chosenNumber?.provider || undefined;
 
+    // [Hydrogen 4] Use Browser Mic WebRTC when selected and caller ID is Twilio/BulkVS
+    const useBrowserMic = dialMode === 'browser' && provider !== 'telnyx';
+
+    if (useBrowserMic) {
+      try {
+        let dev = deviceRef.current;
+        if (!dev || !voiceSupport.supported) {
+          dev = await initBrowserVoice();
+        }
+        if (!dev) {
+          toast.error(voiceSupport.reason || 'Browser Mic is not available. Switch to "My Phone Bridge" mode.');
+          setLoading(false);
+          return;
+        }
+
+        setActiveDest(dest);
+        setCallState('connecting');
+        const call = await dev.connect({
+          params: {
+            To: dest,
+            CallerId: callerId,
+            Provider: provider || 'twilio',
+          },
+        });
+        activeCallRef.current = call;
+        setLoading(false);
+
+        call.on('ringing', () => {
+          setCallState('ringing');
+        });
+
+        call.on('accept', () => {
+          setCallState('connected');
+          setCallSeconds(0);
+          stopBrowserTimer();
+          timerRef.current = setInterval(() => setCallSeconds(s => s + 1), 1000);
+          toast.success(`📞 Connected to ${dest} — speak into your mic!`);
+          fetchLogs(1);
+        });
+
+        call.on('disconnect', () => {
+          toast.info('Call ended.');
+          resetCallUi();
+          fetchLogs(1);
+          setTimeout(() => fetchLogs(1), 1500);
+        });
+
+        call.on('cancel', () => {
+          toast.info('Call canceled.');
+          resetCallUi();
+          fetchLogs(1);
+        });
+
+        call.on('error', (err) => {
+          console.error('[ManualDialer Call Error]', err);
+          toast.error(err?.message || 'Browser call failed.');
+          resetCallUi();
+          fetchLogs(1);
+        });
+
+        return;
+      } catch (err) {
+        console.error('[ManualDialer WebRTC Connect]', err);
+        toast.error(err?.message || 'Failed to start Browser Mic call.');
+        resetCallUi();
+        return;
+      }
+    }
+
+    // [Hydrogen 4] Phone Bridge mode (calls user's own phone first, then dials destination)
+    if (!bridgeNumber.trim()) {
+      toast.error('Enter "Your Phone Number" to receive the call and bridge directly to your contact.');
+      setLoading(false);
+      return;
+    }
+
     try {
+      // Original call skipped bridgeNumber:
+      // const res = await apiClient.post('/api/dialer/manual-call', {
+      //   toNumber: toNumber.trim(),
+      //   callerId,
+      //   provider,
+      // });
       const res = await apiClient.post('/api/dialer/manual-call', {
-        toNumber: toNumber.trim(),
+        toNumber: dest,
         callerId,
+        bridgeNumber: bridgeNumber.trim(),
         provider,
       });
       setResult(res.data);
-      toast.success('📞 Call initiated!');
+      toast.success(`📞 Ringing your phone (${bridgeNumber.trim()}) — pick up to talk with ${dest}!`);
       setToNumber('');
       fetchLogs(1);
+      setTimeout(() => fetchLogs(1), 4000);
     } catch (err) {
       const msg = err.response?.data?.message || 'Failed to place call.';
       toast.error(msg);
@@ -200,6 +397,29 @@ export default function ManualDialer() {
     } finally {
       setLoading(false);
     }
+  };
+
+  // [Hydrogen 4] Live browser call controls (Mute / Hang Up / DTMF)
+  const handleToggleMute = () => {
+    const call = activeCallRef.current;
+    if (!call) return;
+    const nextMuted = !isMuted;
+    call.mute(nextMuted);
+    setIsMuted(nextMuted);
+  };
+
+  const handleHangUp = () => {
+    try {
+      activeCallRef.current?.disconnect();
+    } catch {
+      resetCallUi();
+    }
+  };
+
+  const handleSendDigit = (digit) => {
+    try {
+      activeCallRef.current?.sendDigits(digit);
+    } catch { /* silent */ }
   };
 
   const totalPages = Math.ceil(totalLogs / LIMIT);
@@ -307,9 +527,139 @@ export default function ManualDialer() {
           <div className="panel-content">
             <h2>Place a Call</h2>
 
+            {/* [Hydrogen 4] Direct Talk Mode Selector: Browser Mic (WebRTC) vs. My Phone Bridge */}
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 6, color: 'var(--light-text-color)' }}>
+                How do you want to talk?
+              </label>
+              <div style={{ display: 'flex', gap: 6, background: '#f1f5f9', padding: 4, borderRadius: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => setDialMode('browser')}
+                  disabled={callState !== 'idle'}
+                  style={{
+                    flex: 1, padding: '8px 10px', fontSize: 12, fontWeight: 700, borderRadius: 7,
+                    border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+                    background: dialMode === 'browser' ? '#ffffff' : 'transparent',
+                    color: dialMode === 'browser' ? '#4f46e5' : '#64748b',
+                    boxShadow: dialMode === 'browser' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                  }}
+                >
+                  <Headphones size={14} /> Browser Mic
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDialMode('bridge')}
+                  disabled={callState !== 'idle'}
+                  style={{
+                    flex: 1, padding: '8px 10px', fontSize: 12, fontWeight: 700, borderRadius: 7,
+                    border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+                    background: dialMode === 'bridge' ? '#ffffff' : 'transparent',
+                    color: dialMode === 'bridge' ? '#0f766e' : '#64748b',
+                    boxShadow: dialMode === 'bridge' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                  }}
+                >
+                  <Smartphone size={14} /> My Phone Bridge
+                </button>
+              </div>
+              {dialMode === 'browser' && voiceSupport.checked && !voiceSupport.supported && (
+                <div style={{
+                  marginTop: 8, padding: '8px 10px', borderRadius: 8, fontSize: 12,
+                  background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e',
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8,
+                }}>
+                  <span>{voiceSupport.reason}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDialMode('bridge')}
+                    style={{
+                      flexShrink: 0, padding: '4px 8px', borderRadius: 6, border: 'none',
+                      background: '#d97706', color: '#fff', fontSize: 11, fontWeight: 700, cursor: 'pointer',
+                    }}
+                  >
+                    Use Phone Bridge
+                  </button>
+                </div>
+              )}
+              {dialMode === 'browser' && callerIds.find(c => c.number === callerId)?.provider === 'telnyx' && (
+                <div style={{
+                  marginTop: 8, padding: '8px 10px', borderRadius: 8, fontSize: 12,
+                  background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6',
+                }}>
+                  Telnyx Caller ID selected — switch to <strong>My Phone Bridge</strong> to call via Telnyx.
+                </div>
+              )}
+            </div>
+
+            {/* [Hydrogen 4] Live Active Browser Call Controls */}
+            {callState !== 'idle' && (
+              <div style={{
+                marginBottom: 18, padding: 16, borderRadius: 12,
+                background: callState === 'connected' ? 'linear-gradient(135deg, #065f46, #047857)' : 'linear-gradient(135deg, #312e81, #4338ca)',
+                color: '#ffffff', boxShadow: '0 6px 18px rgba(0,0,0,0.12)',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, opacity: 0.85 }}>
+                      {callState === 'connecting' ? 'Connecting Mic…' : callState === 'ringing' ? 'Ringing Contact…' : 'Live Two-Way Audio'}
+                    </div>
+                    <div style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>{activeDest}</div>
+                  </div>
+                  <div style={{ fontSize: 20, fontWeight: 700, fontFamily: 'monospace' }}>
+                    {callState === 'connected' ? fmtTimer(callSeconds) : '•••'}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    disabled={callState !== 'connected'}
+                    style={{
+                      flex: 1, padding: '9px 12px', borderRadius: 8, border: '1px solid rgba(255,255,255,0.25)',
+                      background: isMuted ? '#f59e0b' : 'rgba(255,255,255,0.16)', color: '#fff',
+                      fontWeight: 700, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+                    }}
+                  >
+                    {isMuted ? <MicOff size={15} /> : <Mic size={15} />}
+                    {isMuted ? 'Unmute' : 'Mute'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleHangUp}
+                    style={{
+                      flex: 1, padding: '9px 12px', borderRadius: 8, border: 'none',
+                      background: '#ef4444', color: '#fff', fontWeight: 700, fontSize: 13,
+                      cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+                    }}
+                  >
+                    <PhoneOff size={15} /> Hang Up
+                  </button>
+                </div>
+
+                {callState === 'connected' && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 4, marginTop: 10 }}>
+                    {['1','2','3','4','5','6','7','8','9','*','0','#'].map(d => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => handleSendDigit(d)}
+                        style={{
+                          padding: '6px 0', borderRadius: 6, border: '1px solid rgba(255,255,255,0.2)',
+                          background: 'rgba(255,255,255,0.12)', color: '#fff', fontWeight: 700, fontSize: 13, cursor: 'pointer',
+                        }}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <form onSubmit={handleCall}>
               <div className="form-group">
-                <label htmlFor="manual-to-number">Destination Number</label>
+                <label htmlFor="manual-to-number">Destination Number (Friend / Contact)</label>
                 <input
                   id="manual-to-number"
                   type="tel"
@@ -320,6 +670,24 @@ export default function ManualDialer() {
                   className="form-control"
                 />
               </div>
+
+              {dialMode === 'bridge' && (
+                <div className="form-group">
+                  <label htmlFor="manual-bridge-number">Your Phone Number (We ring you first, then connect you)</label>
+                  <input
+                    id="manual-bridge-number"
+                    type="tel"
+                    value={bridgeNumber}
+                    onChange={e => handleBridgePhoneChange(e.target.value)}
+                    placeholder="+12025550199 or +919876543210"
+                    required
+                    className="form-control"
+                  />
+                  <small style={{ display: 'block', marginTop: 4, fontSize: 11.5, color: 'var(--light-text-color)' }}>
+                    Saved automatically on this browser for future manual calls.
+                  </small>
+                </div>
+              )}
 
               {/* ── Caller ID Selection with Provider Filter ──────────────── */}
               <div className="form-group">
@@ -449,7 +817,7 @@ export default function ManualDialer() {
               {/* Inline success result */}
               {result && (
                 <div className="alert-success">
-                  ✅ Call initiated — SID: <strong>{result.callSid}</strong>
+                  ✅ {result.message || 'Call initiated'} — SID: <strong>{result.callSid}</strong>
                 </div>
               )}
 
@@ -468,12 +836,12 @@ export default function ManualDialer() {
                 id="btn-manual-call"
                 type="submit"
                 className="start-campaign-btn"
-                disabled={loading || filteredCallerIds.length === 0 || !toNumber.trim() || !callerId}
+                disabled={loading || callState !== 'idle' || filteredCallerIds.length === 0 || !toNumber.trim() || !callerId}
                 style={{ width: '100%' }}
               >
                 {loading
                   ? <><span className="spinner" />Placing call…</>
-                  : '📞 Call Now'}
+                  : dialMode === 'browser' ? '🎙️ Call Directly in Browser' : '📱 Ring My Phone & Connect'}
               </button>
             </form>
 

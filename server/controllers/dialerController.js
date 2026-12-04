@@ -33,6 +33,8 @@ const Twilio = require('twilio');
 const moment = require('moment-timezone');
 const mongoose = require('mongoose');
 const axios = require('axios');
+// [Hydrogen 4] Added crypto for HMAC-signed manual bridge webhooks
+const crypto = require('crypto');
 
 const { getTenantDb, getConnectionHealth } = require('../db/connectionManager');
 const { getModels } = require('../models/tenantModels');
@@ -447,7 +449,7 @@ exports.outboundIvr = async (req, res) => {
       if (campaignId) {
         const campaign = await Campaign.findById(campaignId).select('voicemailUrl pressOneLabel connectMode agentConnectMode assignedAgentId agentSimEnabled agentSimAgentId').lean();
         if (campaign) {
-          voicemailUrl  = campaign.voicemailUrl;
+          voicemailUrl = campaign.voicemailUrl;
           pressOneLabel = campaign.pressOneLabel || 'our agent';
 
           // ── Agent-connect mode: skip IVR, bridge directly to agent ──────────
@@ -618,9 +620,13 @@ exports.twilioStatusCallback = async (req, res) => {
     const tenantDb = getTenantDb(tenantId);
     const { Campaign, VoiceDialerLog, CallLog, Agent } = getModels(tenantDb);
 
+    // [Hydrogen 4] Support parentCallSid / callLogId lookup for Browser & Bridge manual calls
+    const lookupSid = req.query.parentCallSid || CallSid;
     const [logEntry, callLog] = await Promise.all([
-      VoiceDialerLog.findOne({ callSid: CallSid }),
-      CallLog.findOne({ callSid: CallSid }),
+      VoiceDialerLog.findOne({ callSid: lookupSid }),
+      req.query.callLogId
+        ? CallLog.findById(req.query.callLogId)
+        : CallLog.findOne({ callSid: lookupSid }),
     ]);
 
     // ── Update agent isOnCall flag for agent-connect campaigns ──────────────
@@ -628,9 +634,9 @@ exports.twilioStatusCallback = async (req, res) => {
       const agentId = logEntry?.agentId || callLog?.agentId;
       const terminalStates = ['completed', 'failed', 'no-answer', 'busy', 'canceled'];
       if (CallStatus === 'in-progress') {
-        await Agent.findByIdAndUpdate(agentId, { isOnCall: true, currentCallSid: CallSid }).catch(() => {});
+        await Agent.findByIdAndUpdate(agentId, { isOnCall: true, currentCallSid: CallSid }).catch(() => { });
       } else if (terminalStates.includes(CallStatus)) {
-        await Agent.findByIdAndUpdate(agentId, { isOnCall: false, currentCallSid: null }).catch(() => {});
+        await Agent.findByIdAndUpdate(agentId, { isOnCall: false, currentCallSid: null }).catch(() => { });
       }
     }
 
@@ -641,9 +647,21 @@ exports.twilioStatusCallback = async (req, res) => {
 
     let newVoiceStatus = CallStatus;
     let newCallStatus = CallStatus;
+    const isManualCall = callLog?.callType === 'manual';
 
+    // [Hydrogen 4] Preserve callType:'manual' and original destination 'to' for manual calls; map in-progress -> answered
+    // Original:
+    // const updateCallLog = {
+    //   status: newCallStatus, to: To, from: From, callType: 'outbound',
+    //   ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
+    //   ...(RecordingUrl && { callRecordingUrl: RecordingUrl }),
+    //   twilioCallDetails: req.body,
+    // };
     const updateCallLog = {
-      status: newCallStatus, to: To, from: From, callType: 'outbound',
+      status: newCallStatus === 'in-progress' ? 'answered' : newCallStatus,
+      ...(isManualCall && callLog?.to ? {} : { to: To }),
+      from: isManualCall && callLog?.from ? callLog.from : From,
+      callType: isManualCall ? 'manual' : 'outbound',
       ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
       ...(RecordingUrl && { callRecordingUrl: RecordingUrl }),
       twilioCallDetails: req.body,
@@ -657,13 +675,14 @@ exports.twilioStatusCallback = async (req, res) => {
     let incrementCompleted = false;
 
     switch (CallStatus) {
+      case 'in-progress':
       case 'answered':
         if (logEntry && logEntry.status !== 'answered') {
           await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsAnswered: 1 } });
         }
         break;
       case 'completed':
-        if (!(logEntry?.status === 'answered' || callLog?.status === 'answered')) {
+        if (!(logEntry?.status === 'answered' || callLog?.status === 'answered' || callLog?.status === 'in-progress')) {
           updateVoiceLog.status = 'no-answer';
           updateCallLog.status = 'no-answer';
         } else {
@@ -684,9 +703,9 @@ exports.twilioStatusCallback = async (req, res) => {
       try {
         const details = await fetchCallDetails(tenantDb, CallSid);
         if (details) {
-          if (details.price)    updateCallLog.callCost     = details.price;
+          if (details.price) updateCallLog.callCost = details.price;
           if (details.duration) {
-            updateCallLog.callDuration  = details.duration;
+            updateCallLog.callDuration = details.duration;
             updateVoiceLog.callDuration = details.duration;
           }
           if (details.direction?.includes('inbound')) updateCallLog.callType = 'inbound';
@@ -746,8 +765,12 @@ exports.recordingStatusCallback = async (req, res) => {
     const { CallLog } = getModels(tenantDb);
 
     if (RecordingUrl) {
+      // [Hydrogen 4] Original: await CallLog.findOneAndUpdate({ callSid: CallSid }, { callRecordingUrl: `${RecordingUrl}.mp3` });
+      const recFilter = req.query.callLogId
+        ? { $or: [{ callSid: CallSid }, { _id: req.query.callLogId }] }
+        : { callSid: CallSid };
       await CallLog.findOneAndUpdate(
-        { callSid: CallSid },
+        recFilter,
         { callRecordingUrl: `${RecordingUrl}.mp3` } // Add .mp3 extension for direct playback
       );
     }
@@ -937,18 +960,18 @@ const processCampaignCalls = async (campaignId) => {
       `&tenantId=${encodeURIComponent(tenantId)}`;
 
     const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
-    const amdCallbackUrl    = `${baseUrl}/api/dialer/amd-callback?tenantId=${encodeURIComponent(tenantId)}`;
-    const recCallbackUrl    = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const amdCallbackUrl = `${baseUrl}/api/dialer/amd-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
 
     // ── Provider-agnostic call creation ─────────────────────────────────
     const call = await makeCall(tenantDb, {
-      to:                     queuedLogEntry.phoneNumber,
-      from:                   queuedLogEntry.callerId,
-      url:                    ivrUrl,
-      statusCallback:         statusCallbackUrl,
+      to: queuedLogEntry.phoneNumber,
+      from: queuedLogEntry.callerId,
+      url: ivrUrl,
+      statusCallback: statusCallbackUrl,
       recordingStatusCallback: recCallbackUrl,
-      record:                 true,
-      machineDetection:       'DetectMessageEnd',
+      record: true,
+      machineDetection: 'DetectMessageEnd',
       asyncAmdStatusCallback: amdCallbackUrl,
     });
 
@@ -1154,7 +1177,7 @@ exports.amdCallback = async (req, res) => {
       await Promise.all([
         VoiceDialerLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
         CallLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
-      ]).catch(() => {});
+      ]).catch(() => { });
 
       return res.status(204).send();
     }
@@ -1185,17 +1208,323 @@ exports.amdCallback = async (req, res) => {
 };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  MANUAL DIALER
+//  MANUAL DIALER  (Direct Browser WebRTC Audio + My Phone Click-to-Call Bridge)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// [Hydrogen 4] Shared helpers for manual WebRTC & Phone Bridge signing/validation
+const getManualBaseUrl = () =>
+  process.env.TWILIO_WEBHOOK_BASE_URL ||
+  process.env.PUBLIC_URL ||
+  (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+
+const signBridgePayload = ({ tenantId, to, callerId, callLogId }) => {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET missing for bridge signature.');
+  const payload = `${tenantId}|${to}|${callerId}|${callLogId}`;
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+};
+
+const verifyBridgeSignature = ({ tenantId, to, callerId, callLogId, sig }) => {
+  if (!sig || !process.env.JWT_SECRET) return false;
+  const expected = signBridgePayload({ tenantId, to, callerId, callLogId });
+  const a = Buffer.from(String(sig), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+const verifyTwilioWebhook = (req, authToken) => {
+  if (!authToken) return false;
+  const sig = req.headers['x-twilio-signature'];
+  if (!sig) return false;
+  const baseUrl = getManualBaseUrl();
+  const cand1 = `${baseUrl}${req.originalUrl}`;
+  const cand2 = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+  return (
+    Twilio.validateRequest(authToken, sig, cand1, req.body || {}) ||
+    Twilio.validateRequest(authToken, sig, cand2, req.body || {})
+  );
+};
+
+/**
+ * [Hydrogen 4] GET /api/dialer/voice-token
+ * Auto-provisions a per-tenant Twilio TwiML App + API Key (encrypted in DB) and
+ * returns a short-lived WebRTC AccessToken so the user can talk directly from browser mic.
+ */
+exports.getManualVoiceToken = async (req, res) => {
+  const tenantId = req.tenantId;
+  const tenantDb = req.tenantDb;
+
+  try {
+    const { Setting } = getModels(tenantDb);
+    const settings = await Setting.findOne({});
+    const provider = (settings?.provider || 'twilio').toLowerCase();
+
+    if (provider === 'telnyx') {
+      return res.status(200).json({
+        supported: false,
+        provider: 'telnyx',
+        reason: 'Browser Mic mode requires Twilio. Switch to "My Phone Bridge" for Telnyx caller IDs.',
+      });
+    }
+
+    const { accountSID, authToken } = await getTwilioSettings(tenantDb);
+    if (!accountSID || !authToken || accountSID.startsWith('placeholder')) {
+      return res.status(200).json({
+        supported: false,
+        provider: 'twilio',
+        reason: 'Twilio Account SID & Auth Token are not configured in Settings.',
+      });
+    }
+
+    const baseUrl = getManualBaseUrl();
+    const desiredVoiceUrl = `${baseUrl}/api/dialer/manual-browser-twiml?tenantId=${encodeURIComponent(tenantId)}`;
+    const client = Twilio(accountSID, authToken);
+
+    let needsSave = false;
+    let twimlAppSid = settings?.twilioTwimlAppSid || null;
+    let apiKeySid = settings?.twilioApiKeySid || null;
+    let apiKeySecret = settings?.twilioApiKeySecret || null;
+
+    if (!twimlAppSid) {
+      const existingApps = await client.applications.list({ friendlyName: 'NovaDial Browser Softphone', limit: 1 });
+      if (existingApps.length > 0) {
+        twimlAppSid = existingApps[0].sid;
+        if (existingApps[0].voiceUrl !== desiredVoiceUrl || existingApps[0].voiceMethod !== 'POST') {
+          await client.applications(twimlAppSid).update({ voiceUrl: desiredVoiceUrl, voiceMethod: 'POST' });
+        }
+      } else {
+        const createdApp = await client.applications.create({
+          friendlyName: 'NovaDial Browser Softphone',
+          voiceUrl: desiredVoiceUrl,
+          voiceMethod: 'POST',
+        });
+        twimlAppSid = createdApp.sid;
+      }
+      needsSave = true;
+    } else if (req.query.refresh === '1') {
+      await client.applications(twimlAppSid).update({ voiceUrl: desiredVoiceUrl, voiceMethod: 'POST' }).catch(() => { });
+    }
+
+    if (!apiKeySid || !apiKeySecret) {
+      const newKey = await client.newKeys.create({ friendlyName: 'NovaDial Browser Voice Key' });
+      apiKeySid = newKey.sid;
+      apiKeySecret = newKey.secret;
+      needsSave = true;
+    }
+
+    if (needsSave && settings) {
+      settings.twilioTwimlAppSid = twimlAppSid;
+      settings.twilioApiKeySid = apiKeySid;
+      settings.twilioApiKeySecret = apiKeySecret;
+      await settings.save();
+    }
+
+    const { AccessToken } = Twilio.jwt;
+    const { VoiceGrant } = AccessToken;
+    const identity = `agent_${String(req.user?._id || req.user?.id || 'admin').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const accessToken = new AccessToken(accountSID, apiKeySid, apiKeySecret, { identity, ttl: 3600 });
+    accessToken.addGrant(new VoiceGrant({ outgoingApplicationSid: twimlAppSid, incomingAllow: false }));
+
+    return res.status(200).json({
+      supported: true,
+      provider: 'twilio',
+      token: accessToken.toJwt(),
+      identity,
+    });
+  } catch (err) {
+    console.error('[ManualVoiceToken][Hydrogen 4] Error:', err.message);
+    return res.status(200).json({
+      supported: false,
+      provider: 'twilio',
+      reason: `Browser WebRTC setup failed (${err.message}). You can still use "My Phone Bridge" mode to talk directly.`,
+    });
+  }
+};
+
+/**
+ * [Hydrogen 4] POST /api/dialer/manual-browser-twiml
+ * Twilio TwiML App webhook called when user initiates an outbound browser WebRTC call.
+ * Validates X-Twilio-Signature to prevent toll fraud, enforces DNC, logs CallLog, and <Dial>s destination.
+ */
+exports.manualBrowserTwiml = async (req, res) => {
+  const voiceResponse = new Twilio.twiml.VoiceResponse();
+  const tenantId = req.query.tenantId;
+  const rawTo = req.body.To || req.query.To;
+  const rawCallerId = req.body.CallerId || req.body.callerId || '';
+  const parentCallSid = req.body.CallSid;
+
+  if (!tenantId || !rawTo) {
+    voiceResponse.say({ voice: 'Polly.Amy' }, 'Missing call parameters. Goodbye.');
+    voiceResponse.hangup();
+    res.type('text/xml');
+    return res.status(400).send(voiceResponse.toString());
+  }
+
+  try {
+    const tenantDb = getTenantDb(tenantId);
+    const { authToken, byocTrunkSid } = await getTwilioSettings(tenantDb);
+    const reqProvider = (req.body.Provider || '').toLowerCase();
+
+    if (!verifyTwilioWebhook(req, authToken)) {
+      console.warn(`[ManualBrowserTwiML][Hydrogen 4] Rejected invalid Twilio signature for tenant=${tenantId}`);
+      return res.status(403).send('<Response><Say>Unauthorized request.</Say><Hangup/></Response>');
+    }
+
+    const normalizedTo = normalizePhoneNumber(rawTo);
+    const callerId = normalizePhoneNumber(rawCallerId) || rawCallerId;
+    if (!normalizedTo) {
+      voiceResponse.say({ voice: 'Polly.Amy' }, 'Invalid destination phone number. Goodbye.');
+      voiceResponse.hangup();
+      res.type('text/xml');
+      return res.send(voiceResponse.toString());
+    }
+
+    const { CallLog, DNCContact } = getModels(tenantDb);
+    const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
+    if (dncEntry) {
+      voiceResponse.say({ voice: 'Polly.Amy' }, 'This number is on the Do Not Call list. Goodbye.');
+      voiceResponse.hangup();
+      res.type('text/xml');
+      return res.send(voiceResponse.toString());
+    }
+
+    const callLog = await CallLog.create({
+      campaignId: null,
+      contactId: null,
+      phoneNumber: normalizedTo,
+      callSid: parentCallSid || `browser_${Date.now()}`,
+      status: 'dialing',
+      to: normalizedTo,
+      from: callerId || normalizedTo,
+      callType: 'manual',
+    });
+
+    const baseUrl = getManualBaseUrl();
+    const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLog._id.toString())}`;
+    const actionUrl = `${baseUrl}/api/dialer/manual-dial-complete?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLog._id.toString())}`;
+    const legStatusUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLog._id.toString())}&parentCallSid=${encodeURIComponent(parentCallSid || '')}`;
+
+    const dial = voiceResponse.dial({
+      callerId: callerId || normalizedTo,
+      record: 'record-from-answer',
+      recordingStatusCallback: recCallbackUrl,
+      recordingStatusCallbackMethod: 'POST',
+      action: actionUrl,
+      method: 'POST',
+      timeout: 35,
+    });
+    const numberOpts = {
+      statusCallbackEvent: 'initiated ringing answered completed',
+      statusCallback: legStatusUrl,
+      statusCallbackMethod: 'POST',
+      ...(reqProvider === 'bulkvs' && byocTrunkSid && /^BY[0-9a-fA-F]{32}$/.test(byocTrunkSid)
+        ? { byoc: byocTrunkSid }
+        : {}),
+    };
+    dial.number(numberOpts, normalizedTo);
+
+    res.type('text/xml');
+    return res.send(voiceResponse.toString());
+  } catch (err) {
+    console.error('[ManualBrowserTwiML][Hydrogen 4] Error:', err.message);
+    voiceResponse.say({ voice: 'Polly.Amy' }, 'An error occurred connecting your call. Goodbye.');
+    voiceResponse.hangup();
+    res.type('text/xml');
+    return res.status(500).send(voiceResponse.toString());
+  }
+};
+
+/**
+ * [Hydrogen 4] GET/POST /api/dialer/manual-bridge-twiml
+ * Called by Twilio/Telnyx when the user answers their own phone in "My Phone Bridge" mode.
+ * Verifies HMAC signature before bridging audio directly to the friend/customer number.
+ */
+exports.manualBridgeTwiml = async (req, res) => {
+  const voiceResponse = new Twilio.twiml.VoiceResponse();
+  const { tenantId, to, callerId, callLogId, sig } = req.query;
+
+  if (!tenantId || !to || !callerId || !callLogId || !verifyBridgeSignature({ tenantId, to, callerId, callLogId, sig })) {
+    console.warn(`[ManualBridgeTwiML][Hydrogen 4] Rejected invalid HMAC signature for tenant=${tenantId}`);
+    voiceResponse.say({ voice: 'Polly.Amy' }, 'Unauthorized bridge request. Goodbye.');
+    voiceResponse.hangup();
+    res.type('text/xml');
+    return res.status(403).send(voiceResponse.toString());
+  }
+
+  try {
+    const baseUrl = getManualBaseUrl();
+    const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
+    const actionUrl = `${baseUrl}/api/dialer/manual-dial-complete?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
+
+    voiceResponse.say({ voice: 'Polly.Amy' }, 'Connecting your call now.');
+    const dial = voiceResponse.dial({
+      callerId,
+      record: 'record-from-answer',
+      recordingStatusCallback: recCallbackUrl,
+      recordingStatusCallbackMethod: 'POST',
+      action: actionUrl,
+      method: 'POST',
+      timeout: 35,
+    });
+    dial.number(to);
+
+    res.type('text/xml');
+    return res.send(voiceResponse.toString());
+  } catch (err) {
+    console.error('[ManualBridgeTwiML][Hydrogen 4] Error:', err.message);
+    voiceResponse.say({ voice: 'Polly.Amy' }, 'Unable to connect your call. Goodbye.');
+    voiceResponse.hangup();
+    res.type('text/xml');
+    return res.status(500).send(voiceResponse.toString());
+  }
+};
+
+/**
+ * [Hydrogen 4] POST /api/dialer/manual-dial-complete
+ * <Dial action="..."> callback that finalizes manual CallLog status & duration cleanly.
+ */
+exports.manualDialComplete = async (req, res) => {
+  const { tenantId, callLogId, parentCallSid } = req.query;
+  const { DialCallStatus, DialCallDuration, CallSid, RecordingUrl } = req.body || {};
+
+  try {
+    if (tenantId) {
+      const tenantDb = getTenantDb(tenantId);
+      const { CallLog } = getModels(tenantDb);
+      const statusMap = {
+        completed: 'completed',
+        answered: 'completed',
+        'no-answer': 'no-answer',
+        busy: 'busy',
+        failed: 'failed',
+        canceled: 'completed',
+      };
+      const finalStatus = statusMap[DialCallStatus] || 'completed';
+      const filter = callLogId ? { _id: callLogId } : { callSid: parentCallSid || CallSid };
+      await CallLog.findOneAndUpdate(filter, {
+        status: finalStatus,
+        callType: 'manual',
+        ...(DialCallDuration && { callDuration: parseInt(DialCallDuration, 10) }),
+        ...(RecordingUrl && { callRecordingUrl: `${RecordingUrl}.mp3` }),
+      });
+    }
+  } catch (err) {
+    console.warn('[ManualDialComplete][Hydrogen 4] Log update warning:', err.message);
+  }
+
+  res.type('text/xml');
+  return res.status(200).send('<Response><Hangup/></Response>');
+};
 
 /**
  * POST /api/dialer/manual-call
- * Place a single ad-hoc call from the admin/agent UI.
- * Body: { toNumber, callerId, contactId? }
+ * Place a single ad-hoc manual call bridged to the agent/user's own phone (`bridgeNumber`).
+ * Body: { toNumber, callerId, bridgeNumber, contactId?, provider? }
  * Saves a CallLog with callType:'manual' — visible in Call Logs with tag.
  */
 exports.manualCall = async (req, res) => {
-  const { toNumber, callerId, contactId, provider } = req.body;
+  // [Hydrogen 4] Added bridgeNumber so manual calls bridge two-way audio to the user's phone
+  const { toNumber, callerId, bridgeNumber, contactId, provider } = req.body;
 
   if (!toNumber || !callerId) {
     return res.status(400).json({ message: 'toNumber and callerId are required.' });
@@ -1203,7 +1532,14 @@ exports.manualCall = async (req, res) => {
 
   const normalizedTo = normalizePhoneNumber(toNumber);
   if (!normalizedTo) {
-    return res.status(400).json({ message: 'Invalid phone number format. Use E.164 or 10-digit US format.' });
+    return res.status(400).json({ message: 'Invalid destination number format. Use E.164 or 10-digit US format.' });
+  }
+
+  const normalizedBridge = bridgeNumber ? normalizePhoneNumber(bridgeNumber) : null;
+  if (!normalizedBridge) {
+    return res.status(400).json({
+      message: 'Please enter Your Phone Number to bridge the call, or switch to Browser Mic mode to talk directly from your browser.',
+    });
   }
 
   const tenantId = req.tenantId;
@@ -1218,39 +1554,62 @@ exports.manualCall = async (req, res) => {
       return res.status(403).json({ message: 'This number is on the DNC list and cannot be called.' });
     }
 
-    // Place call via provider abstraction
-    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
-    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
-    const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
-    const recCallbackUrl    = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
-
-    const call = await makeCall(tenantDb, {
-      to:                     normalizedTo,
-      from:                   callerId,
-      provider:               provider,
-      twiml:                  '<Response><Say voice="Polly.Amy">Connecting your call, please wait.</Say><Pause length="60"/></Response>',
-      statusCallback:         statusCallbackUrl,
-      recordingStatusCallback: recCallbackUrl,
-      record:                 true,
-    });
-
-    // Log with callType: 'manual' so it's filterable in Call Logs
+    // [Hydrogen 4] Create manual CallLog entry first so HMAC bridge URL includes callLogId
     const callLog = await CallLog.create({
-      campaignId:  null,
-      contactId:   contactId || null,
+      campaignId: null,
+      contactId: contactId || null,
       phoneNumber: normalizedTo,
-      callSid:     call.sid,
-      status:      'dialing',
-      to:          normalizedTo,
-      from:        callerId,
-      callType:    'manual',
-      agentId:     req.user?._id || null,
+      status: 'dialing',
+      to: normalizedTo,
+      from: callerId,
+      callType: 'manual',
+      agentId: req.user?._id || null,
     });
+
+    const baseUrl = getManualBaseUrl();
+    const callLogId = callLog._id.toString();
+    const sig = signBridgePayload({ tenantId, to: normalizedTo, callerId, callLogId });
+    const bridgeTwimlUrl =
+      `${baseUrl}/api/dialer/manual-bridge-twiml` +
+      `?tenantId=${encodeURIComponent(tenantId)}` +
+      `&to=${encodeURIComponent(normalizedTo)}` +
+      `&callerId=${encodeURIComponent(callerId)}` +
+      `&callLogId=${encodeURIComponent(callLogId)}` +
+      `&sig=${encodeURIComponent(sig)}`;
+
+    const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
+    const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
+
+    // [Hydrogen 4] Call user's bridge phone first; on answer, Twilio/Telnyx fetches bridgeTwimlUrl to dial normalizedTo directly!
+    // Original stub call (did not connect any person):
+    // const call = await makeCall(tenantDb, {
+    //   to: normalizedTo, from: callerId, provider,
+    //   twiml: '<Response><Say voice="Polly.Amy">Connecting your call, please wait.</Say><Pause length="60"/></Response>',
+    //   statusCallback: statusCallbackUrl, recordingStatusCallback: recCallbackUrl, record: true,
+    // });
+    let call;
+    try {
+      call = await makeCall(tenantDb, {
+        to: normalizedBridge,
+        from: callerId,
+        provider: provider,
+        url: bridgeTwimlUrl,
+        statusCallback: statusCallbackUrl,
+        recordingStatusCallback: recCallbackUrl,
+        record: true,
+      });
+    } catch (providerErr) {
+      await CallLog.findByIdAndUpdate(callLog._id, { status: 'failed' }).catch(() => { });
+      throw providerErr;
+    }
+
+    callLog.callSid = call.sid;
+    await callLog.save();
 
     res.status(201).json({
-      message:   'Manual call initiated.',
-      callSid:   call.sid,
-      status:    call.status,
+      message: 'Calling your phone now — answer to connect directly with ' + normalizedTo + '.',
+      callSid: call.sid,
+      status: call.status,
       callLogId: callLog._id,
     });
 
