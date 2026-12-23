@@ -76,13 +76,15 @@ exports.handleInboundCall = async (req, res) => {
             status: 'forwarded',
           }).catch(err => console.error('[Inbound][Hydrogen 4] Failed to log AI call:', err.message));
           const aiResp = new Twilio.twiml.VoiceResponse();
-          aiResp.redirect(
-            cfg.baseUrl + '/api/twilio/incoming-call' +
-            '?apiKey=' + encodeURIComponent(cfg.apiKey) +
-            '&agentId=' + encodeURIComponent(setting.agentSimAgentId) +
-            '&from=' + encodeURIComponent(From || '') +
-            '&to=' + encodeURIComponent(To || '')
-          );
+          aiResp.redirect(agentSimService.buildSignedAiWebhookUrl({
+            cfg,
+            routePath: '/api/twilio/incoming-call',
+            params: {
+              agentId: setting.agentSimAgentId,
+              from: From || '',
+              to: To || '',
+            },
+          }));
           res.type('text/xml');
           return res.send(aiResp.toString());
         }

@@ -128,6 +128,16 @@ const blogRoutes = require('./routes/blogRoutes');
 app.use('/api', blogRoutes);
 
 
+// ── Reconcile stale dialing logs every 2 minutes ─────────────────────────────
+cron.schedule('*/2 * * * *', async () => {
+  try {
+    const { reconcileStuckCampaignCalls } = require('./controllers/dialerController');
+    await reconcileStuckCampaignCalls();
+  } catch (err) {
+    console.error('[Cron] Stuck call watchdog error:', err.message);
+  }
+});
+
 // ── CallLog cleanup — daily at 2 AM UTC ──────────────────────────────────────
 cron.schedule('0 2 * * *', () => {
   console.log('[Cron] Running scheduled CallLog cleanup...');

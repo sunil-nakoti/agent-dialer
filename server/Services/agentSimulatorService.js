@@ -7,6 +7,54 @@
  */
 
 const axios = require('axios');
+const crypto = require('crypto');
+
+/**
+ * Build a tamper-proof signed webhook URL for Twilio -> VoiceAgent redirects.
+ */
+const buildSignedAiWebhookUrl = ({ cfg, routePath, params = {} }) => {
+    const cleanPath = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    const dialerTs = String(Date.now());
+    const dialerSig = crypto
+        .createHmac('sha256', cfg.apiKey)
+        .update(`${cleanPath}|${dialerTs}`)
+        .digest('hex');
+
+    const search = new URLSearchParams({
+        apiKey: cfg.apiKey,
+        dialerTs,
+        dialerSig,
+    });
+    for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') {
+            search.set(k, String(v));
+        }
+    }
+    return `${cfg.baseUrl}${cleanPath}?${search.toString()}`;
+};
+
+/**
+ * Request an AI-generated SMS reply (or appointment booking) from VoiceAgent.
+ */
+const requestAiSmsReply = async ({ tenantDb, from, to, body, agentId, threadHistory = [] }) => {
+    const config = await getAgentSimulatorConfig(tenantDb);
+    if (!config) {
+        throw new Error('Agent Simulator is not enabled or configured for this account.');
+    }
+
+    const res = await axios.post(
+        `${config.baseUrl}/api/twilio/dialer-sms`,
+        { from, to, body, agentId, threadHistory },
+        {
+            headers: {
+                'X-Api-Key': config.apiKey,
+                'Content-Type': 'application/json',
+            },
+            timeout: 15000,
+        }
+    );
+    return res.data;
+};
 
 /**
  * Retrieves the Agent Simulator settings for a specific tenant database.
@@ -111,5 +159,7 @@ const testConnection = async (baseUrl, apiKey) => {
 module.exports = {
     getAgentSimulatorConfig,
     getAgents,
-    testConnection
+    testConnection,
+    buildSignedAiWebhookUrl,
+    requestAiSmsReply
 };

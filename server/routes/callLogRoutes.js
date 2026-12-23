@@ -7,5 +7,6 @@ const { tenantMiddleware } = require('../middleware/tenantMiddleware');
 
 // Both admin (sees all their logs) and agent (sees own logs) — role filtering in controller
 router.get('/call-logs', protect, tenantMiddleware, callLogController.getCallLogs);
+router.get('/call-logs/:id/recording', protect, tenantMiddleware, callLogController.streamRecording);
 
 module.exports = router;

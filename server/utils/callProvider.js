@@ -71,7 +71,10 @@ const makeCall = async (tenantDb, params) => {
     record:               params.record !== false, // record by default
   };
 
-  if (params.url)   callPayload.url    = params.url;
+  if (params.url) {
+    callPayload.url    = params.url;
+    callPayload.method = params.urlMethod || 'POST';
+  }
   if (params.twiml) callPayload.twiml  = params.twiml;
 
   if (params.recordingStatusCallback) {
@@ -113,8 +116,9 @@ const fetchCallDetails = async (tenantDb, callSid) => {
     const client = twilio(settings.accountSID, settings.authToken);
     const details = await client.calls(callSid).fetch();
     return {
+      status:    details.status || null,
       price:     details.price ? Math.abs(parseFloat(details.price)) : null,
-      duration:  details.duration ? parseInt(details.duration, 10) : null,
+      duration:  details.duration !== undefined && details.duration !== null ? parseInt(details.duration, 10) : null,
       direction: details.direction,
     };
   } catch {

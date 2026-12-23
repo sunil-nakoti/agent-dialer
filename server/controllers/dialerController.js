@@ -33,8 +33,21 @@ const Twilio = require('twilio');
 const moment = require('moment-timezone');
 const mongoose = require('mongoose');
 const axios = require('axios');
-// [Hydrogen 4] Added crypto for HMAC-signed manual bridge webhooks
+// [Hydrogen 4] Added crypto, fs, path for HMAC webhooks & MP3 validation
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+/**
+ * Shared production-safe webhook base URL resolver across outbound, IVR, AMD & manual calls.
+ */
+const getWebhookBaseUrl = () => {
+  const configured = (process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (configured && !(process.env.NODE_ENV === 'production' && /localhost|127\.0\.0\.1/i.test(configured))) {
+    return configured;
+  }
+  return process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : (configured || 'http://localhost:5053');
+};
 
 const { getTenantDb, getConnectionHealth } = require('../db/connectionManager');
 const { getModels } = require('../models/tenantModels');
@@ -431,8 +444,7 @@ exports.outboundIvr = async (req, res) => {
   const tenantId = (req.query.tenantId || '').trim();
 
   const decodedPhone = decodeURIComponent(customerPhoneNumber);
-  // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
-  const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+  const baseUrl = getWebhookBaseUrl();
 
   // Resolve tenant if available (for contact name lookup)
   let firstName = 'customer';
@@ -473,26 +485,31 @@ exports.outboundIvr = async (req, res) => {
               if (cfg) {
                 console.log('[IVR] AI Agent routing: agentId=' + campaign.agentSimAgentId);
                 const aiResp = new Twilio.twiml.VoiceResponse();
-                // [Hydrogen 4] Also pass from & to query params for Agent Simulator context
-                // aiResp.redirect(
-                //   cfg.baseUrl + '/api/twilio/outbound-answered' +
-                //   '?apiKey=' + encodeURIComponent(cfg.apiKey) +
-                //   '&agentId=' + encodeURIComponent(campaign.agentSimAgentId) +
-                //   '&campaignId=' + encodeURIComponent(campaignId)
-                // );
-                aiResp.redirect(
-                  cfg.baseUrl + '/api/twilio/outbound-answered' +
-                  '?apiKey=' + encodeURIComponent(cfg.apiKey) +
-                  '&agentId=' + encodeURIComponent(campaign.agentSimAgentId) +
-                  '&campaignId=' + encodeURIComponent(campaignId) +
-                  '&from=' + encodeURIComponent(req.query.customerPhoneNumber || '') +
-                  '&to=' + encodeURIComponent(req.query.twilioCallerId || '')
-                );
+                aiResp.redirect(agentSimService.buildSignedAiWebhookUrl({
+                  cfg,
+                  routePath: '/api/twilio/outbound-answered',
+                  params: {
+                    agentId: campaign.agentSimAgentId,
+                    campaignId,
+                    from: req.query.customerPhoneNumber || '',
+                    to: req.query.twilioCallerId || '',
+                  },
+                }));
                 res.type('text/xml');
                 return res.send(aiResp.toString());
               }
+              const unconfiguredResp = new Twilio.twiml.VoiceResponse();
+              unconfiguredResp.say({ voice: 'Polly.Amy' }, 'Our AI voice service is currently offline. Please expect a follow up shortly. Goodbye.');
+              unconfiguredResp.hangup();
+              res.type('text/xml');
+              return res.send(unconfiguredResp.toString());
             } catch (aiErr) {
               console.error('[IVR] Agent Simulator routing error:', aiErr.message);
+              const errResp = new Twilio.twiml.VoiceResponse();
+              errResp.say({ voice: 'Polly.Amy' }, 'We are unable to connect our AI representative right now. Please try again later. Goodbye.');
+              errResp.hangup();
+              res.type('text/xml');
+              return res.send(errResp.toString());
             }
           }
           // === End Agent Simulator AI override ===
@@ -542,14 +559,23 @@ exports.outboundIvr = async (req, res) => {
   const gather = voiceResponse.gather({ numDigits: 1, action: actionUrl, method: 'POST', timeout: 15 });
 
   if (voicemailUrl) {
-    // Play the MP3 first, then prompt
+    // Play the MP3 first if local file or external HTTPS URL is valid, then prompt
     const filename = voicemailUrl.startsWith('http')
       ? (() => { try { return new URL(voicemailUrl).pathname; } catch { return voicemailUrl; } })()
       : voicemailUrl;
-    const filenameOnly = filename.split('/').pop();
-    const absoluteUrl = `${baseUrl}/api/upload/play/${filenameOnly}`;
-    gather.play(absoluteUrl);
-    gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+    const filenameOnly = path.basename(filename || '');
+    const isLocalPlay = !voicemailUrl.startsWith('http') || voicemailUrl.includes('/api/upload/play/') || voicemailUrl.includes('/uploads/voicemails/');
+    const localFilePath = path.join(__dirname, '../uploads/voicemails', filenameOnly);
+    if (isLocalPlay && filenameOnly && fs.existsSync(localFilePath)) {
+      gather.play(`${baseUrl}/api/upload/play/${encodeURIComponent(filenameOnly)}`);
+      gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+    } else if (!isLocalPlay && /^https?:\/\//i.test(voicemailUrl)) {
+      gather.play(voicemailUrl);
+      gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+    } else {
+      console.warn(`[IVR] Voicemail audio file missing (${filenameOnly}); falling back to TTS prompt.`);
+      gather.say({ voice: 'Polly.Amy' }, `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`);
+    }
   } else {
     gather.say({ voice: 'Polly.Amy' }, `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`);
   }
@@ -656,18 +682,18 @@ exports.twilioStatusCallback = async (req, res) => {
       return res.status(200).send('<Response/>');
     }
 
+    const prevVoiceStatus = logEntry?.status || null;
+    const prevCallStatus = callLog?.status || null;
+
     let newVoiceStatus = CallStatus;
     let newCallStatus = CallStatus;
     const isManualCall = callLog?.callType === 'manual';
+    const rawError = req.body.ErrorMessage || req.body.error || (req.body.ErrorCode ? `Twilio Error ${req.body.ErrorCode}` : undefined);
+    const mergedDetails = {
+      ...req.body,
+      ...(rawError ? { error: rawError } : {}),
+    };
 
-    // [Hydrogen 4] Preserve callType:'manual' and original destination 'to' for manual calls; map in-progress -> answered
-    // Original:
-    // const updateCallLog = {
-    //   status: newCallStatus, to: To, from: From, callType: 'outbound',
-    //   ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
-    //   ...(RecordingUrl && { callRecordingUrl: RecordingUrl }),
-    //   twilioCallDetails: req.body,
-    // };
     const updateCallLog = {
       status: newCallStatus === 'in-progress' ? 'answered' : newCallStatus,
       ...(isManualCall && callLog?.to ? {} : { to: To }),
@@ -675,12 +701,12 @@ exports.twilioStatusCallback = async (req, res) => {
       callType: isManualCall ? 'manual' : 'outbound',
       ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
       ...(RecordingUrl && { callRecordingUrl: RecordingUrl }),
-      twilioCallDetails: req.body,
+      twilioCallDetails: mergedDetails,
     };
     const updateVoiceLog = {
       status: newVoiceStatus,
       ...(CallDuration && { callDuration: parseInt(CallDuration, 10) }),
-      twilioCallDetails: req.body,
+      twilioCallDetails: mergedDetails,
     };
 
     let incrementCompleted = false;
@@ -688,19 +714,26 @@ exports.twilioStatusCallback = async (req, res) => {
     switch (CallStatus) {
       case 'in-progress':
       case 'answered':
-        if (logEntry && logEntry.status !== 'answered') {
+        if (logEntry && !['answered', 'in-progress'].includes(prevVoiceStatus)) {
           await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsAnswered: 1 } });
         }
         break;
-      case 'completed':
-        if (!(logEntry?.status === 'answered' || callLog?.status === 'answered' || callLog?.status === 'in-progress')) {
+      case 'completed': {
+        const hadDuration = parseInt(CallDuration || '0', 10) > 0;
+        const wasAnswered =
+          hadDuration ||
+          ['answered', 'in-progress', 'completed'].includes(prevVoiceStatus) ||
+          ['answered', 'in-progress', 'completed'].includes(prevCallStatus);
+        if (!wasAnswered) {
           updateVoiceLog.status = 'no-answer';
           updateCallLog.status = 'no-answer';
         } else {
           updateVoiceLog.status = 'completed';
+          updateCallLog.status = 'completed';
         }
         incrementCompleted = true;
         break;
+      }
       case 'failed':
       case 'no-answer':
       case 'busy':
@@ -715,9 +748,13 @@ exports.twilioStatusCallback = async (req, res) => {
         const details = await fetchCallDetails(tenantDb, CallSid);
         if (details) {
           if (details.price) updateCallLog.callCost = details.price;
-          if (details.duration) {
+          if (details.duration !== null && details.duration !== undefined) {
             updateCallLog.callDuration = details.duration;
             updateVoiceLog.callDuration = details.duration;
+            if (details.duration > 0 && updateVoiceLog.status === 'no-answer') {
+              updateVoiceLog.status = 'completed';
+              updateCallLog.status = 'completed';
+            }
           }
           if (details.direction?.includes('inbound')) updateCallLog.callType = 'inbound';
         }
@@ -726,16 +763,14 @@ exports.twilioStatusCallback = async (req, res) => {
       }
     }
 
-    // Apply updates
+    // Apply updates independently so one schema failure never blocks the other
     const saves = [];
-    if (logEntry) saves.push(Object.assign(logEntry, updateVoiceLog) && logEntry.save());
-    if (callLog) saves.push(Object.assign(callLog, updateCallLog) && callLog.save());
+    if (logEntry) saves.push((Object.assign(logEntry, updateVoiceLog), logEntry.save().catch(e => console.error('[StatusCB] VoiceDialerLog save failed:', e.message))));
+    if (callLog) saves.push((Object.assign(callLog, updateCallLog), callLog.save().catch(e => console.error('[StatusCB] CallLog save failed:', e.message))));
     await Promise.all(saves);
 
-    if (
-      incrementCompleted && logEntry &&
-      !['completed', 'failed', 'no-answer', 'busy', 'canceled'].includes(logEntry.status)
-    ) {
+    const terminalStates = ['completed', 'failed', 'no-answer', 'busy', 'canceled', 'voicemail-left', 'voicemail-no-msg'];
+    if (incrementCompleted && logEntry && !terminalStates.includes(prevVoiceStatus)) {
       await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsCompleted: 1 } });
     }
 
@@ -743,11 +778,11 @@ exports.twilioStatusCallback = async (req, res) => {
     if (logEntry?.campaignId) {
       const campaign = await Campaign.findById(logEntry.campaignId);
       if (campaign?.status === 'running') {
-        const [remainingQueued, activeDialing] = await Promise.all([
-          VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'queued' }),
-          VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'dialing' }),
-        ]);
-        if (remainingQueued === 0 && activeDialing === 0) {
+        const activeOrQueued = await VoiceDialerLog.countDocuments({
+          campaignId: campaign._id,
+          status: { $in: ['queued', 'dialing', 'in-progress'] },
+        });
+        if (activeOrQueued === 0) {
           await Campaign.findOneAndUpdate({ _id: campaign._id, status: 'running' }, { $set: { status: 'completed' } });
           stopDialerWorkerForCampaign(campaign._id.toString());
           console.log(`[StatusCB] Campaign ${campaign.name} completed.`);
@@ -873,11 +908,18 @@ const processCampaignCalls = async (campaignId) => {
     }
   }
 
-  const queuedLogEntry = await VoiceDialerLog.findOne({ campaignId: campaign._id, status: 'queued' })
-    .populate('contactId');
+  // Atomically claim the next queued contact so overlapping ticks never double-dial
+  const queuedLogEntry = await VoiceDialerLog.findOneAndUpdate(
+    { campaignId: campaign._id, status: 'queued' },
+    { $set: { status: 'dialing', lastAttemptAt: new Date() }, $inc: { attemptCount: 1 } },
+    { sort: { createdAt: 1 }, new: true }
+  ).populate('contactId');
 
   if (!queuedLogEntry) {
-    const activeDialing = await VoiceDialerLog.countDocuments({ campaignId: campaign._id, status: 'dialing' });
+    const activeDialing = await VoiceDialerLog.countDocuments({
+      campaignId: campaign._id,
+      status: { $in: ['dialing', 'in-progress'] },
+    });
     if (activeDialing === 0) {
       await Campaign.findByIdAndUpdate(campaignId, { status: 'completed' });
       stopDialerWorkerForCampaign(campaignId);
@@ -956,13 +998,7 @@ const processCampaignCalls = async (campaignId) => {
   }
 
   try {
-    queuedLogEntry.status = 'dialing';
-    queuedLogEntry.lastAttemptAt = Date.now();
-    queuedLogEntry.attemptCount = (queuedLogEntry.attemptCount || 0) + 1;
-    await queuedLogEntry.save();
-
-    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
-    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+    const baseUrl = getWebhookBaseUrl();
     const ivrUrl = `${baseUrl}/api/dialer/outbound-ivr` +
       `?customerPhoneNumber=${encodeURIComponent(queuedLogEntry.phoneNumber)}` +
       `&twilioCallerId=${encodeURIComponent(queuedLogEntry.callerId)}` +
@@ -1055,6 +1091,83 @@ exports.startActiveCampaignWorkersOnBoot = async () => {
     }
   } catch (error) {
     console.error('[Boot] Error starting campaign workers on boot:', error);
+  }
+};
+
+/**
+ * Reconcile any active calls stuck in 'dialing' or 'in-progress' beyond 4 minutes
+ * (protects reports if a webhook was dropped or misconfigured).
+ */
+exports.reconcileStuckCampaignCalls = async () => {
+  const { tenantDbs } = getConnectionHealth();
+  const staleCutoff = new Date(Date.now() - 4 * 60 * 1000);
+  const hardTimeoutCutoff = new Date(Date.now() - 30 * 60 * 1000);
+
+  for (const dbName of tenantDbs) {
+    const tenantId = dbName.replace(/^tenant_/, '');
+    try {
+      const tenantDb = getTenantDb(tenantId);
+      const { VoiceDialerLog, CallLog, Campaign } = getModels(tenantDb);
+      const stuckLogs = await VoiceDialerLog.find({
+        status: { $in: ['dialing', 'in-progress'] },
+        updatedAt: { $lte: staleCutoff },
+      }).limit(50);
+
+      for (const log of stuckLogs) {
+        let finalStatus = null;
+        let finalDuration = log.callDuration || 0;
+        let note = '';
+
+        if (log.callSid) {
+          const details = await fetchCallDetails(tenantDb, log.callSid);
+          if (details?.status && !['queued', 'ringing', 'in-progress'].includes(details.status)) {
+            finalDuration = details.duration ?? finalDuration;
+            finalStatus = details.status === 'completed'
+              ? (finalDuration > 0 || log.status === 'answered' || log.status === 'in-progress' ? 'completed' : 'no-answer')
+              : details.status;
+          }
+        }
+
+        if (!finalStatus && log.updatedAt <= hardTimeoutCutoff) {
+          finalStatus = log.callSid ? 'no-answer' : 'failed';
+          note = 'Auto-finalized after webhook timeout';
+        }
+
+        if (finalStatus) {
+          const prevStatus = log.status;
+          log.status = finalStatus;
+          log.callDuration = finalDuration;
+          if (note) log.twilioCallDetails = { ...(log.twilioCallDetails || {}), error: note };
+          await log.save().catch(() => {});
+
+          if (log.callSid) {
+            await CallLog.findOneAndUpdate(
+              { callSid: log.callSid },
+              {
+                status: finalStatus,
+                callDuration: finalDuration,
+                ...(note ? { 'twilioCallDetails.error': note } : {}),
+              }
+            ).catch(() => {});
+          }
+
+          if (!['completed', 'failed', 'no-answer', 'busy', 'canceled'].includes(prevStatus)) {
+            await Campaign.findByIdAndUpdate(log.campaignId, { $inc: { contactsCompleted: 1 } }).catch(() => {});
+          }
+
+          const remaining = await VoiceDialerLog.countDocuments({
+            campaignId: log.campaignId,
+            status: { $in: ['queued', 'dialing', 'in-progress'] },
+          });
+          if (remaining === 0) {
+            await Campaign.findOneAndUpdate({ _id: log.campaignId, status: 'running' }, { $set: { status: 'completed' } });
+            stopDialerWorkerForCampaign(log.campaignId.toString());
+          }
+        }
+      }
+    } catch (err) {
+      console.error(`[Watchdog] Tenant "${tenantId}" error:`, err.message);
+    }
   }
 };
 
@@ -1174,8 +1287,7 @@ exports.amdCallback = async (req, res) => {
       .lean();
 
     const voicemailUrl = logEntry?.campaignId?.voicemailUrl;
-    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'http://localhost:5051';
-    const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+    const baseUrl = getWebhookBaseUrl();
 
     if (!voicemailUrl) {
       // No voicemail configured for this campaign — just hang up politely
@@ -1223,10 +1335,7 @@ exports.amdCallback = async (req, res) => {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 // [Hydrogen 4] Shared helpers for manual WebRTC & Phone Bridge signing/validation
-const getManualBaseUrl = () =>
-  process.env.TWILIO_WEBHOOK_BASE_URL ||
-  process.env.PUBLIC_URL ||
-  (process.env.NODE_ENV === 'production' ? 'https://novadial.nksny.com' : 'http://localhost:5053');
+const getManualBaseUrl = getWebhookBaseUrl;
 
 const signBridgePayload = ({ tenantId, to, callerId, callLogId }) => {
   const secret = process.env.JWT_SECRET;

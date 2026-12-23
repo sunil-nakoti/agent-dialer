@@ -39,6 +39,8 @@ router.get('/status', protect, tenantMiddleware, async (req, res) => {
             isConfigured,
             baseUrl: agentSim.baseUrl || '',
             agentLimit: agentSim.agentLimit || 5,
+            smsAutoReplyEnabled: agentSim.smsAutoReplyEnabled || false,
+            smsAgentId: agentSim.smsAgentId || '',
             maskedApiKey: agentSim.apiKey ? `••••••••${agentSim.apiKey.slice(-4)}` : ''
         });
     } catch (error) {
@@ -103,12 +105,14 @@ router.post('/settings', protect, tenantMiddleware, async (req, res) => {
         // const tenantDb = getTenantDb(req);
         const tenantDb = req.tenantDb;
         const { Setting } = getModels(tenantDb);
-        const { baseUrl, apiKey, isEnabled, agentLimit } = req.body;
+        const { baseUrl, apiKey, isEnabled, agentLimit, smsAutoReplyEnabled, smsAgentId } = req.body;
 
         const updateData = {
             'agentSimulator.baseUrl': (baseUrl || '').trim(),
             'agentSimulator.isEnabled': isEnabled !== undefined ? isEnabled : true,
-            'agentSimulator.agentLimit': agentLimit || 5
+            'agentSimulator.agentLimit': agentLimit || 5,
+            ...(smsAutoReplyEnabled !== undefined ? { 'agentSimulator.smsAutoReplyEnabled': Boolean(smsAutoReplyEnabled) } : {}),
+            ...(smsAgentId !== undefined ? { 'agentSimulator.smsAgentId': String(smsAgentId || '').trim() } : {}),
         };
 
         // Only update API key if a new one was entered (not the masked placeholder)

@@ -15,6 +15,11 @@ const Twilio = require('twilio');
 const { getTenantDb } = require('../db/connectionManager');
 const { getModels }   = require('../models/tenantModels');
 const { getTwilioSettings } = require('../utils/twilioService');
+const { decryptField } = require('../utils/encryptionUtil');
+const { extractLookupVariants, formatForDialing } = require('../utils/phoneNumberUtil');
+const agentSimService = require('../Services/agentSimulatorService');
+
+const OPT_OUT_KEYWORDS = new Set(['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT']);
 
 // ─── getInbox ──────────────────────────────────────────────────────────────────
 // @route   GET /api/sms/inbox
@@ -30,23 +35,31 @@ exports.getInbox = async (req, res) => {
     const number = req.query.number || null;
     const search = req.query.search || null;
 
-    // Build filter
+    // Build filter (note: SmsMessage.body is AES-256-GCM encrypted at rest, so text search filters decrypted results cleanly)
     const filter = {};
     if (number) filter.$or = [{ to: number }, { from: number }];
-    if (search) {
-      filter.$or = [
-        { from: new RegExp(search.replace(/\D/g, ''), 'i') },
-        { to:   new RegExp(search.replace(/\D/g, ''), 'i') },
-        { body: new RegExp(search, 'i') },
-      ];
-    }
 
-    const [messages, total, twilioNumbers, bulkvsNumbers] = await Promise.all([
-      SmsMessage.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-      SmsMessage.countDocuments(filter),
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const digitsOnly = search ? String(search).replace(/\D/g, '') : '';
+
+    const [rawMessages, twilioNumbers, bulkvsNumbers] = await Promise.all([
+      SmsMessage.find(filter).sort({ createdAt: -1 }).limit(searchLower ? 500 : skip + limit).lean(),
       TwilioNumber.find({ 'capabilities.sms': true }, 'phoneNumber friendlyName').lean(),
       BulkvsNumber.find({ status: 'active' }, 'phoneNumber label friendlyName').lean(),
     ]);
+
+    const { decryptField } = require('../utils/encryptionUtil');
+    let decryptedMessages = rawMessages.map(m => ({ ...m, body: decryptField(m.body) }));
+    if (searchLower) {
+      decryptedMessages = decryptedMessages.filter(m =>
+        (digitsOnly && (String(m.from || '').includes(digitsOnly) || String(m.to || '').includes(digitsOnly))) ||
+        String(m.from || '').toLowerCase().includes(searchLower) ||
+        String(m.to || '').toLowerCase().includes(searchLower) ||
+        String(m.body || '').toLowerCase().includes(searchLower)
+      );
+    }
+    const total = searchLower ? decryptedMessages.length : await SmsMessage.countDocuments(filter);
+    const messages = decryptedMessages.slice(skip, skip + limit);
 
     // Unread counts per number (inbound only)
     const unreadCounts = await SmsMessage.aggregate([
@@ -97,7 +110,15 @@ exports.sendReply = async (req, res) => {
   }
 
   try {
-    const { SmsMessage, TwilioNumber, BulkvsNumber } = getModels(req.tenantDb);
+    const { SmsMessage, TwilioNumber, BulkvsNumber, DNCContact } = getModels(req.tenantDb);
+
+    const normalizedTo = formatForDialing(to, 'auto', null) || String(to).trim();
+
+    // Enforce DNC list before sending outbound SMS
+    const dncMatch = await DNCContact.findOne({ phone: { $in: extractLookupVariants(normalizedTo) } }).lean();
+    if (dncMatch) {
+      return res.status(403).json({ message: `Recipient ${normalizedTo} is on the Do Not Contact (DNC) list.` });
+    }
 
     // Validate that 'from' belongs to this tenant (Twilio OR BulkVS)
     const [ownedTwilio, ownedBulkvs] = await Promise.all([
@@ -117,18 +138,18 @@ exports.sendReply = async (req, res) => {
     const twilioClient = new Twilio(settings.accountSID, settings.authToken);
 
     // Build message options — use BYOC trunk for BulkVS numbers
-    const msgOptions = { to, from, body };
+    const msgOptions = { to: normalizedTo, from, body };
     if (ownedBulkvs && settings.byocTrunkSid) {
       msgOptions.byocTrunkSid = settings.byocTrunkSid;
     }
 
     const sent = await twilioClient.messages.create(msgOptions);
 
-    // Store outbound message in this tenant's DB
+    // Store outbound message in this tenant's DB (encrypted at rest by SmsMessage hooks)
     const saved = await SmsMessage.create({
       messageSid: sent.sid,
       from,
-      to,
+      to: normalizedTo,
       body,
       direction:  'outbound',
       status:     sent.status,
@@ -195,7 +216,7 @@ exports.receiveSmsWebhook = async (req, res) => {
 
   try {
     const tenantDb   = getTenantDb(tenantId);
-    const { SmsMessage } = getModels(tenantDb);
+    const { SmsMessage, Setting, TwilioNumber, BulkvsNumber, DNCContact } = getModels(tenantDb);
 
     // Upsert to avoid duplicates if Twilio retries
     await SmsMessage.updateOne(
@@ -216,10 +237,159 @@ exports.receiveSmsWebhook = async (req, res) => {
     );
 
     console.log(`[SMS Webhook] Tenant=${tenantId} | From=${From} → To=${To} | SID=${MessageSid}`);
+
+    const upperBody = String(Body || '').trim().toUpperCase();
+    if (OPT_OUT_KEYWORDS.has(upperBody) && From) {
+      await DNCContact.updateOne(
+        { phone: From },
+        { $setOnInsert: { phone: From, reason: `SMS Opt-Out (${upperBody})`, source: 'auto' } },
+        { upsert: true }
+      ).catch(() => {});
+    }
+
+    // Check if tenant enabled AI Auto-Reply for inbound SMS
+    const tenantSetting = await Setting.findOne({}).lean();
+    const simCfg = tenantSetting?.agentSimulator;
+    if (simCfg?.isEnabled && simCfg?.smsAutoReplyEnabled && simCfg?.smsAgentId && From && To) {
+      try {
+        const recentRaw = await SmsMessage.find({
+          $or: [
+            { from: From, to: To },
+            { from: To, to: From },
+          ],
+        }).sort({ createdAt: -1 }).limit(6).lean();
+
+        const threadHistory = recentRaw.reverse().map(m => ({
+          direction: m.direction,
+          body: decryptField(m.body),
+        }));
+
+        const aiResult = await agentSimService.requestAiSmsReply({
+          tenantDb,
+          from: From,
+          to: To,
+          body: Body || '',
+          agentId: simCfg.smsAgentId,
+          threadHistory,
+        });
+
+        if (aiResult?.reply) {
+          const settings = await getTwilioSettings(tenantDb);
+          const ownedBulkvs = await BulkvsNumber.findOne({ phoneNumber: To, status: 'active' }).lean();
+          const ownedTwilio = await TwilioNumber.findOne({ phoneNumber: To }).lean();
+          if (settings?.accountSID && settings?.authToken && (ownedBulkvs || ownedTwilio)) {
+            const client = new Twilio(settings.accountSID, settings.authToken);
+            const msgOpts = { to: From, from: To, body: aiResult.reply };
+            if (ownedBulkvs && settings.byocTrunkSid) msgOpts.byocTrunkSid = settings.byocTrunkSid;
+            const sent = await client.messages.create(msgOpts);
+
+            await SmsMessage.create({
+              messageSid: sent.sid,
+              from: To,
+              to: From,
+              body: aiResult.reply,
+              direction: 'outbound',
+              status: sent.status || 'sent',
+              isRead: true,
+              aiGenerated: true,
+            });
+            console.log(`[SMS AI Auto-Reply] Tenant=${tenantId} sent AI reply to ${From} (intent=${aiResult.intent})`);
+          }
+        }
+      } catch (aiErr) {
+        console.warn('[SMS Webhook] AI auto-reply warning:', aiErr.message);
+      }
+    }
   } catch (error) {
     console.error('[SMS Webhook] Error storing message:', error.message);
     // Do NOT return 5xx — Twilio would retry. Always 200.
   }
 
   respond();
+};
+
+// ─── suggestAiReply ───────────────────────────────────────────────────────────
+// @route   POST /api/sms/ai-suggest
+// @access  Private (per-tenant)
+exports.suggestAiReply = async (req, res) => {
+  const { contactNumber, ourNumber, agentId } = req.body || {};
+  if (!contactNumber || !ourNumber) {
+    return res.status(400).json({ message: 'contactNumber and ourNumber are required.' });
+  }
+
+  try {
+    const { SmsMessage, Setting } = getModels(req.tenantDb);
+    const setting = await Setting.findOne({}).lean();
+    const resolvedAgentId = agentId || setting?.agentSimulator?.smsAgentId || '';
+
+    const rawThread = await SmsMessage.find({
+      $or: [
+        { from: contactNumber, to: ourNumber },
+        { from: ourNumber, to: contactNumber },
+      ],
+    }).sort({ createdAt: -1 }).limit(10).lean();
+
+    const ordered = rawThread.reverse().map(m => ({
+      direction: m.direction,
+      body: decryptField(m.body),
+    }));
+    const lastInbound = [...ordered].reverse().find(m => m.direction === 'inbound')?.body || ordered[ordered.length - 1]?.body || 'Customer inquiry';
+
+    const result = await agentSimService.requestAiSmsReply({
+      tenantDb: req.tenantDb,
+      from: contactNumber,
+      to: ourNumber,
+      body: lastInbound,
+      agentId: resolvedAgentId,
+      threadHistory: ordered,
+    });
+
+    res.status(200).json({
+      reply: result?.reply || '',
+      intent: result?.intent || 'reply',
+      appointmentBooked: result?.appointmentBooked || null,
+    });
+  } catch (error) {
+    console.error('[SMS] suggestAiReply error:', error.message);
+    res.status(500).json({ message: error.message || 'Failed to generate AI suggestion.' });
+  }
+};
+
+// ─── getAiSmsConfig / saveAiSmsConfig ─────────────────────────────────────────
+exports.getAiSmsConfig = async (req, res) => {
+  try {
+    const { Setting } = getModels(req.tenantDb);
+    const s = await Setting.findOne({}).lean();
+    res.status(200).json({
+      agentSimEnabled: Boolean(s?.agentSimulator?.isEnabled),
+      smsAutoReplyEnabled: Boolean(s?.agentSimulator?.smsAutoReplyEnabled),
+      smsAgentId: s?.agentSimulator?.smsAgentId || '',
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+exports.saveAiSmsConfig = async (req, res) => {
+  try {
+    const { smsAutoReplyEnabled, smsAgentId } = req.body || {};
+    const { Setting } = getModels(req.tenantDb);
+    const updated = await Setting.findOneAndUpdate(
+      {},
+      {
+        $set: {
+          ...(smsAutoReplyEnabled !== undefined ? { 'agentSimulator.smsAutoReplyEnabled': Boolean(smsAutoReplyEnabled) } : {}),
+          ...(smsAgentId !== undefined ? { 'agentSimulator.smsAgentId': String(smsAgentId || '').trim() } : {}),
+        },
+      },
+      { new: true, upsert: true }
+    );
+    res.status(200).json({
+      message: 'SMS AI settings updated.',
+      smsAutoReplyEnabled: Boolean(updated?.agentSimulator?.smsAutoReplyEnabled),
+      smsAgentId: updated?.agentSimulator?.smsAgentId || '',
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
 };

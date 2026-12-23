@@ -6,7 +6,12 @@
 'use strict';
 
 const mongoose  = require('mongoose');
+const axios     = require('axios');
 const { getModels } = require('../models/tenantModels');
+const { getTwilioSettings } = require('../utils/twilioService');
+const { getTelnyxSettings } = require('../utils/telnyxService');
+
+const ALLOWED_RECORDING_HOSTS = /^(?:api\.twilio\.com|media\.twiliocdn\.com|[a-z0-9-]+\.twiliocdn\.com|api\.telnyx\.com)$/i;
 
 const formatDuration = (seconds) => {
   const n = parseInt(seconds, 10);
@@ -97,5 +102,74 @@ exports.getCallLogs = async (req, res) => {
   } catch (error) {
     console.error('[CallLog] getCallLogs error:', error);
     res.status(500).json({ message: 'Server error while fetching call logs.', error: error.message });
+  }
+};
+
+// ─── streamRecording ──────────────────────────────────────────────────────────
+// @route   GET /api/call-logs/:id/recording
+// @access  Private (proxies Twilio/Telnyx media with tenant Basic/Bearer Auth so browser never hits Twilio 20003)
+exports.streamRecording = async (req, res) => {
+  try {
+    if (!req.user) return res.status(401).json({ message: 'Authentication required.' });
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid call log ID.' });
+    }
+
+    const { CallLog } = getModels(req.tenantDb);
+    const filter = { _id: id };
+    if (req.user.role === 'agent') {
+      filter.agentId = req.user._id;
+    }
+
+    const log = await CallLog.findOne(filter).lean();
+    if (!log || !log.callRecordingUrl) {
+      return res.status(404).json({ message: 'Recording not found.' });
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(log.callRecordingUrl);
+    } catch {
+      return res.status(400).json({ message: 'Invalid recording URL.' });
+    }
+    if (parsedUrl.protocol !== 'https:' || !ALLOWED_RECORDING_HOSTS.test(parsedUrl.hostname)) {
+      return res.status(403).json({ message: 'Recording host is not permitted.' });
+    }
+
+    const headers = {};
+    if (parsedUrl.hostname.endsWith('twilio.com') || parsedUrl.hostname.endsWith('twiliocdn.com')) {
+      const { accountSID, authToken } = await getTwilioSettings(req.tenantDb);
+      if (!accountSID || !authToken) {
+        return res.status(400).json({ message: 'Twilio credentials required to stream recording.' });
+      }
+      if (parsedUrl.hostname === 'api.twilio.com') {
+        headers.Authorization = `Basic ${Buffer.from(`${accountSID}:${authToken}`).toString('base64')}`;
+      }
+    } else if (parsedUrl.hostname.endsWith('telnyx.com')) {
+      const telnyxCfg = await getTelnyxSettings(req.tenantDb);
+      if (telnyxCfg?.apiKey) {
+        headers.Authorization = `Bearer ${telnyxCfg.apiKey}`;
+      }
+    }
+
+    const upstream = await axios.get(parsedUrl.toString(), {
+      headers,
+      responseType: 'stream',
+      timeout: 20000,
+    });
+
+    res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
+    res.setHeader('Content-Disposition', `inline; filename="recording-${id}.mp3"`);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    upstream.data.pipe(res);
+  } catch (error) {
+    console.error('[CallLog] streamRecording error:', error.response?.status || error.message);
+    if (!res.headersSent) {
+      res.status(error.response?.status === 404 ? 404 : 502).json({
+        message: 'Unable to fetch recording from provider.',
+        error: error.message,
+      });
+    }
   }
 };

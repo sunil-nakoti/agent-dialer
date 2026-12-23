@@ -1,6 +1,6 @@
 // frontend/src/components/CallLogs.jsx
 import React, { useState, useEffect } from 'react';
-import { Search, Home, ChevronLeft, ChevronRight, Play, Download, Phone, PhoneIncoming, PhoneOutgoing } from 'lucide-react';
+import { Search, Home, ChevronLeft, ChevronRight, Play, Download, Phone, PhoneIncoming, PhoneOutgoing, X } from 'lucide-react';
 import apiClient from "../../../utils/apiClient";
 import "@/css/calllog.css";
 
@@ -13,6 +13,52 @@ const CallLogs = () => {
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [playingAudio, setPlayingAudio] = useState(null);
+  const [loadingRecId, setLoadingRecId] = useState(null);
+
+  useEffect(() => {
+    return () => {
+      if (playingAudio?.url) URL.revokeObjectURL(playingAudio.url);
+    };
+  }, [playingAudio]);
+
+  const fetchRecordingBlobUrl = async (logId) => {
+    const res = await apiClient.get(`/api/call-logs/${logId}/recording`, { responseType: 'blob' });
+    return URL.createObjectURL(res.data);
+  };
+
+  const handlePlayRecording = async (log) => {
+    setLoadingRecId(log._id);
+    try {
+      const url = await fetchRecordingBlobUrl(log._id);
+      if (playingAudio?.url) URL.revokeObjectURL(playingAudio.url);
+      setPlayingAudio({ url, to: log.to, from: log.from, id: log._id });
+    } catch (err) {
+      console.error('Error playing recording:', err);
+      setError(err.response?.data?.message || 'Unable to stream call recording.');
+    } finally {
+      setLoadingRecId(null);
+    }
+  };
+
+  const handleDownloadRecording = async (log) => {
+    setLoadingRecId(log._id);
+    try {
+      const url = await fetchRecordingBlobUrl(log._id);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `recording-${log._id}.mp3`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      console.error('Error downloading recording:', err);
+      setError(err.response?.data?.message || 'Unable to download call recording.');
+    } finally {
+      setLoadingRecId(null);
+    }
+  };
 
   // Fetch call logs from backend
   useEffect(() => {
@@ -236,21 +282,18 @@ const CallLogs = () => {
                           <td className="td-recording">
                             {log.recordingUrl ? (
                               <div className="recording-actions">
-                                <button 
+                                <button
                                   className="recording-btn play-btn"
-                                  onClick={() => window.open(log.recordingUrl, '_blank')}
+                                  onClick={() => handlePlayRecording(log)}
+                                  disabled={loadingRecId === log._id}
                                   title="Play Recording"
                                 >
                                   <Play size={14} />
                                 </button>
-                                <button 
+                                <button
                                   className="recording-btn download-btn"
-                                  onClick={() => {
-                                    const link = document.createElement('a');
-                                    link.href = log.recordingUrl;
-                                    link.download = `recording-${log._id}.mp3`;
-                                    link.click();
-                                  }}
+                                  onClick={() => handleDownloadRecording(log)}
+                                  disabled={loadingRecId === log._id}
                                   title="Download Recording"
                                 >
                                   <Download size={14} />
@@ -343,6 +386,29 @@ const CallLogs = () => {
           </div>
         )}
       </div>
+
+      {playingAudio && (
+        <div style={{
+          position: 'fixed', bottom: 24, right: 24, zIndex: 1050,
+          background: '#0f172a', color: '#fff', padding: '14px 18px',
+          borderRadius: 12, boxShadow: '0 10px 30px rgba(0,0,0,0.35)',
+          minWidth: 320, border: '1px solid rgba(255,255,255,0.12)'
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <span style={{ fontSize: 13, fontWeight: 600 }}>
+              Recording: {playingAudio.from} → {playingAudio.to}
+            </span>
+            <button
+              onClick={() => setPlayingAudio(null)}
+              style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+              title="Close Player"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <audio controls autoPlay src={playingAudio.url} style={{ width: '100%' }} />
+        </div>
+      )}
     </div>
   );
 };

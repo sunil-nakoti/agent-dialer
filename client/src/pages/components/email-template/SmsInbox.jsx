@@ -1,8 +1,9 @@
 // client/src/pages/components/email-template/SmsInbox.jsx
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Send, MessageSquare, Phone, RefreshCw, Search, Check, CheckCheck, Users, Mail } from 'lucide-react';
+import { Send, MessageSquare, Phone, RefreshCw, Search, Check, CheckCheck, Users, Mail, Plus, Bot, Sparkles, X } from 'lucide-react';
 import apiClient from '../../../utils/apiClient';
 import { toast } from 'react-toastify';
+import { COUNTRY_PREFIX_OPTIONS, applyCountryPrefix } from '@/utils/countryPrefixes';
 import '@/css/SmsInbox.css';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -31,6 +32,23 @@ export default function SmsInbox() {
   const [search, setSearch]           = useState('');
   const threadBottomRef = useRef(null);
 
+  // Direct Compose New Message modal
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeFrom, setComposeFrom] = useState('');
+  const [composePrefix, setComposePrefix] = useState('+1');
+  const [composeTo, setComposeTo]     = useState('');
+  const [composeBody, setComposeBody] = useState('');
+  const [composeSending, setComposeSending] = useState(false);
+
+  // AI Agent Messaging state
+  const [aiAgents, setAiAgents]       = useState([]);
+  const [aiAgentId, setAiAgentId]     = useState('');
+  const [aiAutoReply, setAiAutoReply] = useState(false);
+  const [aiSimEnabled, setAiSimEnabled] = useState(false);
+  const [aiDrafting, setAiDrafting]   = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiSaving, setAiSaving]       = useState(false);
+
   // ── Fetch inbox data ────────────────────────────────────────────────────────
   const fetchInbox = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -57,6 +75,97 @@ export default function SmsInbox() {
   }, [search, selectedTo]);
 
   useEffect(() => { fetchInbox(); }, [fetchInbox]);
+
+  // Fetch AI SMS configuration + VoiceAgent agents list
+  useEffect(() => {
+    const loadAiConfig = async () => {
+      try {
+        const [cfgRes, agentsRes] = await Promise.all([
+          apiClient.get('/api/sms/ai-config').catch(() => ({ data: {} })),
+          apiClient.get('/api/agentsim/agents').catch(() => ({ data: [] })),
+        ]);
+        if (cfgRes.data) {
+          setAiSimEnabled(Boolean(cfgRes.data.agentSimEnabled));
+          setAiAutoReply(Boolean(cfgRes.data.smsAutoReplyEnabled));
+          setAiAgentId(cfgRes.data.smsAgentId || '');
+        }
+        const list = Array.isArray(agentsRes.data) ? agentsRes.data : (agentsRes.data?.agents || []);
+        setAiAgents(list);
+      } catch { /* silent */ }
+    };
+    loadAiConfig();
+  }, []);
+
+  const handleSaveAiSmsConfig = async () => {
+    setAiSaving(true);
+    try {
+      await apiClient.post('/api/sms/ai-config', {
+        smsAutoReplyEnabled: aiAutoReply,
+        smsAgentId: aiAgentId,
+      });
+      toast.success('AI SMS configuration saved!');
+      setAiPanelOpen(false);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to save AI SMS settings.');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleDraftAiReply = async () => {
+    if (!selected || !selectedTo) return;
+    setAiDrafting(true);
+    try {
+      const res = await apiClient.post('/api/sms/ai-suggest', {
+        contactNumber: selected,
+        ourNumber: selectedTo,
+        agentId: aiAgentId || undefined,
+      });
+      if (res.data?.reply) {
+        setReplyText(res.data.reply);
+        toast.success(
+          res.data.appointmentBooked
+            ? 'AI drafted reply and booked appointment!'
+            : 'AI draft ready — review and click Send!'
+        );
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'AI draft failed. Check Settings → Agent Simulator.');
+    } finally {
+      setAiDrafting(false);
+    }
+  };
+
+  const handleComposeSend = async (e) => {
+    e.preventDefault();
+    const formattedTo = applyCountryPrefix(composeTo, composePrefix);
+    const fromDid = composeFrom || selectedTo || numbers[0]?.phoneNumber;
+    if (!fromDid || !formattedTo || !composeBody.trim()) {
+      toast.error('Please pick your number, enter recipient phone, and write a message.');
+      return;
+    }
+    setComposeSending(true);
+    try {
+      const res = await apiClient.post('/api/sms/reply', {
+        from: fromDid,
+        to: formattedTo,
+        body: composeBody.trim(),
+      });
+      if (res.data?.sms) {
+        setMessages(prev => [...prev, res.data.sms]);
+      }
+      setSelectedTo(fromDid);
+      setSelected(formattedTo);
+      setComposeTo('');
+      setComposeBody('');
+      setComposeOpen(false);
+      toast.success(`SMS sent to ${formattedTo}!`);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to send SMS.');
+    } finally {
+      setComposeSending(false);
+    }
+  };
 
   // Poll every 15s for fresh incoming SMS
   useEffect(() => {
@@ -162,7 +271,30 @@ export default function SmsInbox() {
             Centralized messaging dashboard — manage replies across all your telephony numbers
           </div>
         </div>
-        <div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setComposeFrom(selectedTo || numbers[0]?.phoneNumber || '');
+              setComposeOpen(true);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <Plus size={15} />
+            New Message
+          </button>
+          <button
+            className="btn btn-light"
+            onClick={() => setAiPanelOpen(v => !v)}
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: 6,
+              borderColor: aiAutoReply ? '#10b981' : undefined,
+              color: aiAutoReply ? '#047857' : undefined,
+            }}
+          >
+            <Bot size={15} />
+            {aiAutoReply ? 'AI Auto-Reply: ON' : 'Connect AI Agent'}
+          </button>
           <button
             className="btn btn-light"
             onClick={() => fetchInbox(true)}
@@ -174,6 +306,50 @@ export default function SmsInbox() {
           </button>
         </div>
       </div>
+
+      {/* AI SMS Auto-Pilot Settings Drawer */}
+      {aiPanelOpen && (
+        <div style={{
+          background: '#fff', border: '1px solid #cbd5e1', borderRadius: 12,
+          padding: '14px 18px', marginBottom: 16, display: 'flex', flexWrap: 'wrap',
+          alignItems: 'center', justifyContent: 'space-between', gap: 12
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <Bot size={20} style={{ color: '#6366f1' }} />
+            <div>
+              <strong style={{ fontSize: 14 }}>VoiceAgent SMS AI Connection</strong>
+              <div style={{ fontSize: 12, color: '#64748b' }}>
+                {aiSimEnabled
+                  ? 'Select an AI agent to draft replies or automatically answer incoming SMS (handles STOP/HELP & Appointment booking).'
+                  : 'Enable VoiceAgent in Settings → Agent Simulator first to power AI SMS.'}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <select
+              value={aiAgentId}
+              onChange={(e) => setAiAgentId(e.target.value)}
+              style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+            >
+              <option value="">-- Select AI Agent --</option>
+              {aiAgents.map(a => (
+                <option key={a.id || a._id} value={a.id || a._id}>{a.name} ({a.role || 'AI'})</option>
+              ))}
+            </select>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={aiAutoReply}
+                onChange={(e) => setAiAutoReply(e.target.checked)}
+              />
+              Auto-Reply Inbound SMS
+            </label>
+            <button className="btn btn-primary" onClick={handleSaveAiSmsConfig} disabled={aiSaving}>
+              {aiSaving ? 'Saving…' : 'Save AI Config'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Stats Cards Row (matching Contact Dashboard) */}
       <div className="sms-stats-grid">
@@ -351,6 +527,9 @@ export default function SmsInbox() {
                         <div className="sms-bubble-text">{msg.body}</div>
                         <div className="sms-bubble-meta">
                           <span>{formatTime(msg.createdAt)}</span>
+                          {msg.aiGenerated && (
+                            <span style={{ fontSize: 10, marginLeft: 6, opacity: 0.85 }}>🤖 AI</span>
+                          )}
                           {isOut && <CheckCheck size={13} style={{ marginLeft: 3 }} />}
                         </div>
                       </div>
@@ -376,6 +555,20 @@ export default function SmsInbox() {
                   }}
                 />
                 <button
+                  type="button"
+                  onClick={handleDraftAiReply}
+                  disabled={aiDrafting}
+                  title="Generate AI Draft Reply"
+                  style={{
+                    padding: '8px 12px', borderRadius: 10, border: '1px solid #c7d2fe',
+                    background: '#eef2ff', color: '#4338ca', fontSize: 12, fontWeight: 600,
+                    display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', flexShrink: 0
+                  }}
+                >
+                  <Sparkles size={14} />
+                  {aiDrafting ? 'Drafting…' : 'AI Draft'}
+                </button>
+                <button
                   type="submit"
                   className="sms-send-btn"
                   disabled={sending || !replyText.trim()}
@@ -395,6 +588,81 @@ export default function SmsInbox() {
         </div>
 
       </div>
+
+      {/* Compose New SMS Modal */}
+      {composeOpen && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)',
+          zIndex: 1060, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16
+        }}>
+          <form onSubmit={handleComposeSend} style={{
+            background: '#fff', borderRadius: 14, width: '100%', maxWidth: 460,
+            padding: 24, boxShadow: '0 20px 50px rgba(0,0,0,0.25)'
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <h5 style={{ margin: 0, fontWeight: 700 }}>Send Direct SMS Message</h5>
+              <button type="button" onClick={() => setComposeOpen(false)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                <X size={18} />
+              </button>
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>From Number (Your DID)</label>
+              <select
+                value={composeFrom}
+                onChange={(e) => setComposeFrom(e.target.value)}
+                required
+                style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+              >
+                <option value="">-- Select Number --</option>
+                {numbers.map(n => (
+                  <option key={n.phoneNumber} value={n.phoneNumber}>
+                    {n.phoneNumber} ({n.source?.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>To Recipient Number</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <select
+                  value={composePrefix}
+                  onChange={(e) => setComposePrefix(e.target.value)}
+                  style={{ width: 150, padding: '8px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                >
+                  {COUNTRY_PREFIX_OPTIONS.map(opt => (
+                    <option key={opt.code} value={opt.code}>{opt.label}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={composeTo}
+                  onChange={(e) => setComposeTo(e.target.value)}
+                  placeholder="9876543210 or +919876543210"
+                  required
+                  style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                />
+              </div>
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Message</label>
+              <textarea
+                rows={4}
+                value={composeBody}
+                onChange={(e) => setComposeBody(e.target.value)}
+                placeholder="Type your SMS message…"
+                required
+                style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+              />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn btn-light" onClick={() => setComposeOpen(false)}>Cancel</button>
+              <button type="submit" className="btn btn-primary" disabled={composeSending}>
+                {composeSending ? 'Sending…' : 'Send SMS'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
     </div>
   );

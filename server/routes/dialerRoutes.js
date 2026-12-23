@@ -41,8 +41,8 @@ router.post('/manual-dial-complete', manualDialComplete);
 
 // ── Public Twilio webhook routes — resolved via ?tenantId= query param ─────
 // Twilio cannot send a JWT. tenantId is embedded in callback URLs at campaign creation.
-router.get('/outbound-ivr',               outboundIvr);
-router.post('/process-outbound-ivr',      processOutboundIvr);
+router.route('/outbound-ivr').get(outboundIvr).post(outboundIvr);
+router.route('/process-outbound-ivr').get(processOutboundIvr).post(processOutboundIvr);
 router.post('/twilio-status-callback',    twilioStatusCallback);
 router.post('/recording-status-callback', recordingStatusCallback);
 // AMD async callback — Twilio posts here when answering machine is detected

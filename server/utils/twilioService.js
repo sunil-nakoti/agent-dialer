@@ -20,19 +20,32 @@ const getTwilioSettings = async (tenantDb) => {
     const { Setting } = getModels(tenantDb);
     const settings = await Setting.findOne({});
 
-    if (settings && settings.accountSID && settings.authToken) {
+    if (settings) {
+      if (settings.accountSID && settings.authToken) {
+        return {
+          accountSID:   settings.accountSID,
+          authToken:    settings.authToken,
+          byocTrunkSid: settings.byocTrunkSid || null,
+        };
+      }
+      // Security: never silently leak another account's .env credentials when a tenant Setting exists
+      throw new Error(
+        'Twilio credentials in your Settings are incomplete or failed to decrypt (check server ENCRYPTION_KEY or re-save in Settings).'
+      );
+    }
+
+    if (process.env.ALLOW_ENV_TWILIO_FALLBACK === 'true' && process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
+      console.warn('[Twilio] No DB settings found for tenant — using explicit ALLOW_ENV_TWILIO_FALLBACK .env credentials.');
       return {
-        accountSID:   settings.accountSID,
-        authToken:    settings.authToken,
-        byocTrunkSid: settings.byocTrunkSid || null,
+        accountSID:   process.env.TWILIO_ACCOUNT_SID,
+        authToken:    process.env.TWILIO_AUTH_TOKEN,
+        byocTrunkSid: null,
       };
     }
 
-    // Fallback to environment variables (bootstrapping / no settings saved yet)
-    console.warn('[Twilio] No DB settings found for tenant — falling back to .env credentials.');
     return {
-      accountSID:   process.env.TWILIO_ACCOUNT_SID || null,
-      authToken:    process.env.TWILIO_AUTH_TOKEN  || null,
+      accountSID:   null,
+      authToken:    null,
       byocTrunkSid: null,
     };
   } catch (error) {

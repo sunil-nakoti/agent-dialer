@@ -43,7 +43,57 @@ const decrypt = (text) => {
   return decrypted;
 };
 
+const FIELD_PREFIX = 'enc:v1:';
+const GCM_IV_LEN = 12;
+
+/**
+ * Encrypt sensitive text/message/secret fields with authenticated AES-256-GCM.
+ * Idempotent: returns already-encrypted values untouched.
+ */
+const encryptField = (plainText) => {
+  if (plainText === null || plainText === undefined || plainText === '') return plainText;
+  const str = String(plainText);
+  if (str.startsWith(FIELD_PREFIX)) return str;
+  const iv = crypto.randomBytes(GCM_IV_LEN);
+  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuffer, iv);
+  let encrypted = cipher.update(str, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const tag = cipher.getAuthTag().toString('hex');
+  return `${FIELD_PREFIX}${iv.toString('hex')}:${tag}:${encrypted}`;
+};
+
+/**
+ * Decrypt sensitive text/message/secret fields. Backward-compatible with legacy plaintext.
+ */
+const decryptField = (value) => {
+  if (value === null || value === undefined || typeof value !== 'string') return value;
+  if (!value.startsWith(FIELD_PREFIX)) return value;
+  const parts = value.slice(FIELD_PREFIX.length).split(':');
+  if (parts.length !== 3) return value;
+  try {
+    const [ivHex, tagHex, cipherHex] = parts;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuffer, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    let decrypted = decipher.update(cipherHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch {
+    return '[Encrypted data unavailable]';
+  }
+};
+
+/**
+ * Deterministic keyed HMAC-SHA256 blind index for searching encrypted PII fields.
+ */
+const blindIndex = (value) => {
+  if (!value) return null;
+  return crypto.createHmac('sha256', keyBuffer).update(String(value).trim().toLowerCase()).digest('hex');
+};
+
 module.exports = {
   encrypt,
   decrypt,
+  encryptField,
+  decryptField,
+  blindIndex,
 };

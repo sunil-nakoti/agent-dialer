@@ -13,6 +13,9 @@ router.use(protect, tenantMiddleware);
 
 router.get('/inbox',              ctrl.getInbox);
 router.post('/reply',             ctrl.sendReply);
+router.post('/ai-suggest',        ctrl.suggestAiReply);
+router.get('/ai-config',          ctrl.getAiSmsConfig);
+router.post('/ai-config',         ctrl.saveAiSmsConfig);
 router.patch('/:id/read',         ctrl.markRead);
 router.patch('/thread-read',      ctrl.markThreadRead);
 

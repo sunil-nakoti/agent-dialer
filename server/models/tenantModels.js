@@ -44,7 +44,7 @@
 
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
-const { encrypt, decrypt } = require('../utils/encryptionUtil');
+const { encrypt, decrypt, encryptField, decryptField } = require('../utils/encryptionUtil');
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  SCHEMA DEFINITIONS
@@ -345,6 +345,8 @@ const settingSchema = new mongoose.Schema({
     apiKey:     { type: String, default: '' },
     isEnabled:  { type: Boolean, default: false },
     agentLimit: { type: Number, default: 5 },
+    smsAutoReplyEnabled: { type: Boolean, default: false },
+    smsAgentId:          { type: String, default: '' },
   },
 
   // [Hydrogen 4] Auto-provisioned Twilio Browser Softphone (WebRTC) credentials per tenant
@@ -356,33 +358,40 @@ settingSchema.pre('save', function (next) {
   if (this.isModified('authToken') && this.authToken) {
     try { this.authToken = encrypt(this.authToken); } catch (e) { return next(new Error('Failed to encrypt Auth Token.')); }
   }
-  // [Hydrogen 4] Encrypt Twilio Browser API Key secret at rest
+  // [Hydrogen 4] Encrypt Twilio Browser API Key secret, Telnyx API Key, & AgentSim API Key at rest
   if (this.isModified('twilioApiKeySecret') && this.twilioApiKeySecret) {
     try { this.twilioApiKeySecret = encrypt(this.twilioApiKeySecret); } catch (e) { return next(new Error('Failed to encrypt Twilio API Key Secret.')); }
+  }
+  if (this.isModified('telnyxApiKey') && this.telnyxApiKey) {
+    try { this.telnyxApiKey = encryptField(this.telnyxApiKey); } catch (e) { return next(new Error('Failed to encrypt Telnyx API Key.')); }
+  }
+  if (this.agentSimulator?.apiKey && this.isModified('agentSimulator.apiKey')) {
+    try { this.agentSimulator.apiKey = encryptField(this.agentSimulator.apiKey); } catch (e) { return next(new Error('Failed to encrypt Agent Simulator API Key.')); }
   }
   this.updatedAt = Date.now();
   next();
 });
-settingSchema.post('findOne', function (doc) {
-  if (doc && doc.authToken) {
+settingSchema.pre('findOneAndUpdate', function (next) {
+  const upd = this.getUpdate() || {};
+  const set = upd.$set || upd;
+  if (set['agentSimulator.apiKey']) set['agentSimulator.apiKey'] = encryptField(set['agentSimulator.apiKey']);
+  if (set.telnyxApiKey) set.telnyxApiKey = encryptField(set.telnyxApiKey);
+  next();
+});
+const hydrateSettingSecrets = (doc) => {
+  if (!doc) return;
+  if (doc.authToken) {
     try { doc.authToken = decrypt(doc.authToken); } catch { doc.authToken = null; }
   }
-  // [Hydrogen 4]
-  if (doc && doc.twilioApiKeySecret) {
+  if (doc.twilioApiKeySecret) {
     try { doc.twilioApiKeySecret = decrypt(doc.twilioApiKeySecret); } catch { doc.twilioApiKeySecret = null; }
   }
-});
-settingSchema.post('find', function (docs) {
-  docs.forEach(doc => {
-    if (doc && doc.authToken) {
-      try { doc.authToken = decrypt(doc.authToken); } catch { doc.authToken = null; }
-    }
-    // [Hydrogen 4]
-    if (doc && doc.twilioApiKeySecret) {
-      try { doc.twilioApiKeySecret = decrypt(doc.twilioApiKeySecret); } catch { doc.twilioApiKeySecret = null; }
-    }
-  });
-});
+  if (doc.telnyxApiKey) doc.telnyxApiKey = decryptField(doc.telnyxApiKey);
+  if (doc.agentSimulator?.apiKey) doc.agentSimulator.apiKey = decryptField(doc.agentSimulator.apiKey);
+};
+settingSchema.post('findOne', hydrateSettingSecrets);
+settingSchema.post('findOneAndUpdate', hydrateSettingSecrets);
+settingSchema.post('find', (docs) => docs.forEach(hydrateSettingSecrets));
 
 // ── TwilioNumber ──────────────────────────────────────────────────────────
 const twilioNumberSchema = new mongoose.Schema({
@@ -427,7 +436,11 @@ const voiceDialerLogSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['queued', 'dialing', 'answered', 'failed', 'no-answer', 'busy', 'canceled', 'dnc-blocked', 'compliance-blocked'],
+    enum: [
+      'queued', 'dialing', 'in-progress', 'answered', 'completed',
+      'failed', 'no-answer', 'busy', 'canceled',
+      'dnc-blocked', 'compliance-blocked', 'voicemail-left', 'voicemail-no-msg',
+    ],
     default: 'queued',
   },
   callSid:           { type: String },
@@ -467,18 +480,47 @@ const followUpSchema = new mongoose.Schema({
 }, { timestamps: true });
 followUpSchema.index({ scheduledAt: 1, status: 1 });
 followUpSchema.index({ phoneNumber: 1, status: 1 });
+followUpSchema.pre('save', function (next) {
+  if (this.isModified('notes') && this.notes) this.notes = encryptField(this.notes);
+  next();
+});
+followUpSchema.post('init', function (doc) {
+  if (doc?.notes) doc.notes = decryptField(doc.notes);
+});
+followUpSchema.post('save', function (doc) {
+  if (doc?.notes) doc.notes = decryptField(doc.notes);
+});
+followUpSchema.post('find', (docs) => docs.forEach(d => { if (d?.notes) d.notes = decryptField(d.notes); }));
+followUpSchema.post('findOne', (doc) => { if (doc?.notes) doc.notes = decryptField(doc.notes); });
 
-// ── SmsMessage (per-tenant inbound/outbound SMS) ───────────────────────────
+// ── SmsMessage (per-tenant inbound/outbound SMS — text encrypted at rest) ───
 const smsMessageSchema = new mongoose.Schema({
   messageSid:  { type: String, unique: true, sparse: true, trim: true },
-  from:        { type: String, required: true, trim: true }, // sender (customer or Lee's number)
-  to:          { type: String, required: true, trim: true }, // recipient (Lee's BulkVS or customer)
-  body:        { type: String, default: '' },
+  from:        { type: String, required: true, trim: true }, // sender (customer or our number)
+  to:          { type: String, required: true, trim: true }, // recipient
+  body:        { type: String, default: '' },                // AES-256-GCM encrypted at rest
   direction:   { type: String, enum: ['inbound', 'outbound'], default: 'inbound' },
   status:      { type: String, default: 'received', trim: true },
   isRead:      { type: Boolean, default: false },
   numSegments: { type: Number, default: 1 },
+  aiGenerated: { type: Boolean, default: false },
 }, { timestamps: true });
+smsMessageSchema.pre('save', function (next) {
+  if (this.isModified('body') && this.body) this.body = encryptField(this.body);
+  next();
+});
+smsMessageSchema.pre('updateOne', function (next) {
+  const upd = this.getUpdate() || {};
+  if (upd.$setOnInsert?.body) upd.$setOnInsert.body = encryptField(upd.$setOnInsert.body);
+  if (upd.$set?.body) upd.$set.body = encryptField(upd.$set.body);
+  next();
+});
+const decryptSmsDoc = (doc) => { if (doc?.body) doc.body = decryptField(doc.body); };
+smsMessageSchema.post('init', decryptSmsDoc);
+smsMessageSchema.post('save', decryptSmsDoc);
+smsMessageSchema.post('findOne', decryptSmsDoc);
+smsMessageSchema.post('findOneAndUpdate', decryptSmsDoc);
+smsMessageSchema.post('find', (docs) => docs.forEach(decryptSmsDoc));
 smsMessageSchema.index({ to: 1, createdAt: -1 });
 smsMessageSchema.index({ from: 1, to: 1, createdAt: -1 });
 smsMessageSchema.index({ isRead: 1 });
