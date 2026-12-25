@@ -185,13 +185,15 @@
 .sa-form-group { display: flex; flex-direction: column; gap: 8px; }
 .sa-form-group label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--sa-muted); }
 .sa-form-group input,
-.sa-form-group select {
+.sa-form-group select,
+.sa-form-group textarea {
   background: rgba(255,255,255,0.05); border: 1px solid var(--sa-border);
   border-radius: 10px; padding: 10px 14px; color: var(--sa-text);
   font-size: 14px; font-family: inherit; transition: border-color 0.2s;
 }
 .sa-form-group input:focus,
-.sa-form-group select:focus { outline: none; border-color: var(--sa-accent); }
+.sa-form-group select:focus,
+.sa-form-group textarea:focus { outline: none; border-color: var(--sa-accent); }
 .sa-form-actions { display: flex; gap: 10px; justify-content: flex-end; }
 
 /* ── PLAN EDITOR ──────────────────────────────────────────────────────────── */

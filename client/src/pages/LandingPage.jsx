@@ -360,7 +360,9 @@ function BlogSection() {
             {posts.map((post) => (
               <div key={post._id} className="lp-blog-card">
                 {post.featuredImage ? (
-                  <img src={post.featuredImage} alt={post.title} className="lp-blog-card-img" style={{ width: '100%', height: 180, objectFit: 'cover' }} />
+                  <Link to={`/blog/${post.slug}`}>
+                    <img src={post.featuredImage} alt={post.title} className="lp-blog-card-img" style={{ width: '100%', height: 180, objectFit: 'cover', display: 'block' }} />
+                  </Link>
                 ) : (
                   <div className="lp-blog-card-img" />
                 )}
@@ -377,10 +379,15 @@ function BlogSection() {
                     <span>&#183;</span>
                     <span>{post.readTime} min read</span>
                   </div>
-                  <a href={`/blog/${post.slug}`} className="lp-blog-link">Read More &#8594;</a>
+                  <Link to={`/blog/${post.slug}`} className="lp-blog-link">Read More &#8594;</Link>
                 </div>
               </div>
             ))}
+          </div>
+        )}
+        {!loading && posts.length > 0 && (
+          <div style={{ textAlign: 'center', marginTop: 28 }}>
+            <Link to="/blog" className="lp-btn lp-btn-ghost">View All Articles &#8594;</Link>
           </div>
         )}
       </div>
@@ -396,6 +403,15 @@ const LandingPage = () => {
       .then(r => r.json())
       .then(data => { if (data.plans?.length === 3) setPlans(data.plans); })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const hash = window.location.hash?.replace(/^#/, '');
+    if (hash) {
+      setTimeout(() => {
+        document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 80);
+    }
   }, []);
 
   const jsonLd = {
@@ -432,6 +448,7 @@ const LandingPage = () => {
             <li><a href="#services" onClick={scrollTo('services')}>Services</a></li>
             <li><a href="#how"      onClick={scrollTo('how')}>How It Works</a></li>
             <li><a href="#pricing"  onClick={scrollTo('pricing')}>Pricing</a></li>
+            <li><Link to="/blog">Blog</Link></li>
             <li><a href="#enquiry"  onClick={scrollTo('enquiry')}>Contact</a></li>
           </ul>
           <div className="lp-nav-cta">
@@ -649,6 +666,7 @@ const LandingPage = () => {
                 <li><a href="#services" onClick={scrollTo('services')}>Services</a></li>
                 <li><a href="#how"      onClick={scrollTo('how')}>How It Works</a></li>
                 <li><a href="#pricing"  onClick={scrollTo('pricing')}>Pricing</a></li>
+                <li><Link to="/blog">Blog</Link></li>
                 <li><Link to="/auth-login">Log In</Link></li>
               </ul>
             </nav>

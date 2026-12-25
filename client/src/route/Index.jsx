@@ -146,6 +146,7 @@ const KnobPreview = lazy(() => import("@/pages/components/charts/KnobPreview"));
 const InboundCalls = lazy(() => import("@/pages/inbound/InboundCalls"));
 const SmsInbox     = lazy(() => import("@/pages/components/email-template/SmsInbox"));
 const LandingPage  = lazy(() => import("@/pages/LandingPage"));
+const BlogPage     = lazy(() => import("@/pages/BlogPage"));
 const SuperAdmin   = lazy(() => import("@/pages/super-admin/SuperAdmin"));
 const ManualDialer = lazy(() => import("@/pages/dialer/ManualDialer"));
 const FollowUps    = lazy(() => import("@/pages/followup/FollowUps"));
@@ -395,9 +396,11 @@ const Router = () => {
             {/* No Sidebar Layout Routes — Public pages */}
             <Route element={<LayoutNoSidebar />}>
 
-              {/* ── Landing Page (Public) — root + /home ── */}
+              {/* ── Landing Page & Public Blog ── */}
               <Route index element={<LazyLoadRoute component={LandingPage} />} />
               <Route path="home" element={<LazyLoadRoute component={LandingPage} />} />
+              <Route path="blog" element={<LazyLoadRoute component={BlogPage} />} />
+              <Route path="blog/:slug" element={<LazyLoadRoute component={BlogPage} />} />
 
               {/* Auth Routes */}
               <Route path="auth-success" element={<LazyLoadRoute component={Success} />} />
