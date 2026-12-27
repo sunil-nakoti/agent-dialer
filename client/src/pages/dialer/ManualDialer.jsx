@@ -36,7 +36,7 @@ export default function ManualDialer() {
   const timerRef      = useRef(null);
 
   // ── Provider Filter state for Caller ID selection ───────────────────────────
-  const [providerFilter, setProviderFilter] = useState('all'); // 'all' | 'twilio' | 'telnyx' | 'bulkvs'
+  const [providerFilter, setProviderFilter] = useState('all'); // 'all' | 'twilio' | 'telnyx' | 'plivo' | 'bulkvs'
   const [searchNumber, setSearchNumber]     = useState('');
 
   // ── Provider connection status ──────────────────────────────────────────────
@@ -150,7 +150,19 @@ export default function ManualDialer() {
       const s = settingsRes.data;
       const provider = s.provider || 'twilio';
 
-      if (provider === 'telnyx') {
+      if (provider === 'plivo') {
+        if (!s.plivoAuthId || !s.plivoAuthToken) {
+          setProviderStatus({ ok: false, provider: 'plivo', message: 'Plivo Auth ID or Auth Token not configured. Go to Settings → Plivo to add them.' });
+          return;
+        }
+        const verifyRes = await apiClient.post('/api/settings/verify', {
+          provider: 'plivo',
+          plivoAuthId: s.plivoAuthId,
+          plivoAuthToken: s.plivoAuthToken,
+        }).catch(e => ({ data: { success: false, message: e.response?.data?.message || 'Plivo verification failed.' } }));
+        const v = verifyRes.data;
+        setProviderStatus({ ok: !!v.success, provider: 'plivo', message: v.success ? '✅ Plivo connected — ready to dial' : `❌ ${v.message}` });
+      } else if (provider === 'telnyx') {
         if (!s.telnyxApiKey || !s.telnyxConnectionId) {
           setProviderStatus({ ok: false, provider: 'telnyx', message: 'Telnyx API Key or Connection ID not configured. Go to Settings → Telnyx to add them.' });
           return;
@@ -185,16 +197,17 @@ export default function ManualDialer() {
   // Auto-check on mount
   useEffect(() => { checkConnection(); }, [checkConnection]);
 
-  // ── Load caller IDs (Twilio + BulkVS + Telnyx) ─────────────────────────────
+  // ── Load caller IDs (Twilio + BulkVS + Telnyx + Plivo) ─────────────────────
   const fetchNumbers = useCallback(async () => {
     setLoadingNums(true);
     try {
-      const [twilioRes, bulkvsRes, telnyxRes] = await Promise.all([
+      const [twilioRes, bulkvsRes, telnyxRes, plivoRes] = await Promise.all([
         // Support both /purchased and /numbers endpoints
         apiClient.get('/api/twilio/purchased').catch(() => apiClient.get('/api/twilio/numbers')).catch(() => ({ data: { numbers: [] } })),
         // Fetch up to 5000 BulkVS numbers so high volume isn't capped at 50
         apiClient.get('/api/bulkvs-numbers', { params: { limit: 5000, status: 'active' } }).catch(() => ({ data: { numbers: [] } })),
         apiClient.get('/api/telnyx-numbers').catch(() => ({ data: { numbers: [] } })),
+        apiClient.get('/api/plivo-numbers').catch(() => ({ data: { numbers: [] } })),
       ]);
 
       const twilioNums = (twilioRes.data.numbers || []).map(n => ({
@@ -215,7 +228,13 @@ export default function ManualDialer() {
         provider: 'telnyx',
       }));
 
-      const all = [...twilioNums, ...telnyxNums, ...bulkvsNums];
+      const plivoNums = (plivoRes.data.numbers || []).map(n => ({
+        number:   n.phoneNumber,
+        label:    `${n.phoneNumber}${n.friendlyName ? ' · ' + n.friendlyName : ''}`,
+        provider: 'plivo',
+      }));
+
+      const all = [...twilioNums, ...plivoNums, ...telnyxNums, ...bulkvsNums];
       setCallerIds(all);
 
       if (all.length > 0 && !callerId) {
@@ -234,6 +253,7 @@ export default function ManualDialer() {
 
   // ── Filter caller IDs by Provider and Search Keyword ───────────────────────
   const twilioCount = useMemo(() => callerIds.filter(c => c.provider === 'twilio').length, [callerIds]);
+  const plivoCount  = useMemo(() => callerIds.filter(c => c.provider === 'plivo').length, [callerIds]);
   const telnyxCount = useMemo(() => callerIds.filter(c => c.provider === 'telnyx').length, [callerIds]);
   const bulkvsCount = useMemo(() => callerIds.filter(c => c.provider === 'bulkvs').length, [callerIds]);
   const totalCount  = callerIds.length;
@@ -304,7 +324,7 @@ export default function ManualDialer() {
     const provider = chosenNumber?.provider || undefined;
 
     // [Hydrogen 4] Use Browser Mic WebRTC when selected and caller ID is Twilio/BulkVS
-    const useBrowserMic = dialMode === 'browser' && provider !== 'telnyx';
+    const useBrowserMic = dialMode === 'browser' && provider !== 'telnyx' && provider !== 'plivo';
 
     if (useBrowserMic) {
       try {
@@ -454,7 +474,7 @@ export default function ManualDialer() {
       {/* Header */}
       <div className="page-header">
         <h1><Phone size={20} style={{ marginRight: 8, verticalAlign: 'middle' }} />Manual Dialer</h1>
-        <p className="subtitle">Place ad-hoc calls using your Twilio, Telnyx, or BulkVS numbers with automatic call logging.</p>
+        <p className="subtitle">Place ad-hoc calls using your Twilio, Plivo, Telnyx, or BulkVS numbers with automatic call logging.</p>
       </div>
 
       {/* ── Provider Connection Status Banner ─────────────────────────────── */}
@@ -496,8 +516,8 @@ export default function ManualDialer() {
           <span style={{
             padding: '2px 10px', borderRadius: 100, fontSize: 11, fontWeight: 700,
             textTransform: 'uppercase', letterSpacing: 0.5,
-            background: providerStatus.provider === 'telnyx' ? 'rgba(139,92,246,0.15)' : 'rgba(220,38,38,0.1)',
-            color: providerStatus.provider === 'telnyx' ? '#7c3aed' : '#dc2626',
+            background: providerStatus.provider === 'telnyx' ? 'rgba(139,92,246,0.15)' : providerStatus.provider === 'plivo' ? 'rgba(16,185,129,0.15)' : 'rgba(220,38,38,0.1)',
+            color: providerStatus.provider === 'telnyx' ? '#7c3aed' : providerStatus.provider === 'plivo' ? '#047857' : '#dc2626',
           }}>
             {providerStatus.provider}
           </span>
@@ -592,12 +612,12 @@ export default function ManualDialer() {
                   </button>
                 </div>
               )}
-              {dialMode === 'browser' && callerIds.find(c => c.number === callerId)?.provider === 'telnyx' && (
+              {(dialMode === 'browser' && ['telnyx', 'plivo'].includes(callerIds.find(c => c.number === callerId)?.provider)) && (
                 <div style={{
                   marginTop: 8, padding: '8px 10px', borderRadius: 8, fontSize: 12,
                   background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6',
                 }}>
-                  Telnyx Caller ID selected — switch to <strong>My Phone Bridge</strong> to call via Telnyx.
+                  {callerIds.find(c => c.number === callerId)?.provider?.toUpperCase()} Caller ID selected — switch to <strong>My Phone Bridge</strong> to call via {callerIds.find(c => c.number === callerId)?.provider?.toUpperCase()}.
                 </div>
               )}
             </div>
@@ -765,6 +785,19 @@ export default function ManualDialer() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setProviderFilter('plivo')}
+                    style={{
+                      flex: 1, padding: '6px 2px', fontSize: 11.5, fontWeight: 700, borderRadius: '7px',
+                      border: 'none', cursor: 'pointer', transition: 'all 0.15s',
+                      background: providerFilter === 'plivo' ? '#ffffff' : 'transparent',
+                      color: providerFilter === 'plivo' ? '#047857' : '#64748b',
+                      boxShadow: providerFilter === 'plivo' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                    }}
+                  >
+                    Plivo ({plivoCount})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setProviderFilter('telnyx')}
                     style={{
                       flex: 1, padding: '6px 2px', fontSize: 11.5, fontWeight: 700, borderRadius: '7px',
@@ -810,7 +843,7 @@ export default function ManualDialer() {
 
                 {/* Dropdown or Empty Warning */}
                 {loadingNums ? (
-                  <p className="subtitle">Loading numbers from Twilio, Telnyx, BulkVS…</p>
+                  <p className="subtitle">Loading numbers from Twilio, Plivo, Telnyx, BulkVS…</p>
                 ) : filteredCallerIds.length === 0 ? (
                   <div style={{
                     padding: '12px 14px', borderRadius: 8, background: '#fff1f2',
@@ -818,6 +851,7 @@ export default function ManualDialer() {
                   }}>
                     No {providerFilter === 'all' ? '' : providerFilter.toUpperCase() + ' '}numbers found.
                     {providerFilter === 'twilio' && ' Make sure Twilio credentials are saved in Settings.'}
+                    {providerFilter === 'plivo' && ' Make sure Plivo Auth ID & Token are saved in Settings.'}
                     {providerFilter === 'telnyx' && ' Make sure Telnyx API Key is saved in Settings.'}
                     {providerFilter === 'bulkvs' && ' Import BulkVS numbers in Settings → BulkVS.'}
                   </div>
@@ -913,6 +947,12 @@ export default function ManualDialer() {
                   <span style={{ fontSize: 13, color: 'var(--light-text-color)' }}>Twilio Numbers</span>
                   <span style={{ fontSize: 13, fontWeight: 700, color: twilioCount > 0 ? '#e11d48' : '#94a3b8' }}>
                     {twilioCount} available
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: 13, color: 'var(--light-text-color)' }}>Plivo Numbers</span>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: plivoCount > 0 ? '#047857' : '#94a3b8' }}>
+                    {plivoCount} available
                   </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>

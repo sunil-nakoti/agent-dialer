@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Eye, Check, Phone, RefreshCw, XCircle, Link, Zap } from 'lucide-react';
+import { Eye, Check, Phone, RefreshCw, XCircle, Link, Zap, Radio } from 'lucide-react';
 import apiClient from '../../../utils/apiClient';
 
 export default function APISettings() {
@@ -12,6 +12,10 @@ export default function APISettings() {
   // Telnyx
   const [telnyxApiKey,       setTelnyxApiKey]       = useState('');
   const [telnyxConnectionId, setTelnyxConnectionId] = useState('');
+  // Plivo
+  const [plivoAuthId,        setPlivoAuthId]        = useState('');
+  const [plivoAuthToken,     setPlivoAuthToken]     = useState('');
+  const [plivoAppId,         setPlivoAppId]         = useState('');
   // UI state
   const [isVerifying,        setIsVerifying]         = useState(false);
   const [isLoading,          setIsLoading]           = useState(true);
@@ -30,6 +34,9 @@ export default function APISettings() {
         setByocTrunkSid(d.byocTrunkSid || '');
         setTelnyxApiKey(d.telnyxApiKey       || '');
         setTelnyxConnectionId(d.telnyxConnectionId || '');
+        setPlivoAuthId(d.plivoAuthId        || '');
+        setPlivoAuthToken(d.plivoAuthToken  || '');
+        setPlivoAppId(d.plivoAppId          || '');
         setMessage({ type: 'success', text: d.message });
       } catch (error) {
         setMessage({ type: 'error', text: error.response?.data?.message || 'Error loading settings.' });
@@ -48,6 +55,10 @@ export default function APISettings() {
       if (provider === 'telnyx') {
         payload.telnyxApiKey       = telnyxApiKey;
         payload.telnyxConnectionId = telnyxConnectionId;
+      } else if (provider === 'plivo') {
+        payload.plivoAuthId    = plivoAuthId;
+        payload.plivoAuthToken = plivoAuthToken;
+        payload.plivoAppId     = plivoAppId.trim() || null;
       } else {
         payload.accountSID   = accountSID;
         payload.authToken    = authToken;
@@ -69,6 +80,9 @@ export default function APISettings() {
       const payload = { provider };
       if (provider === 'telnyx') {
         payload.telnyxApiKey = telnyxApiKey;
+      } else if (provider === 'plivo') {
+        payload.plivoAuthId    = plivoAuthId;
+        payload.plivoAuthToken = plivoAuthToken;
       } else {
         payload.accountSID = accountSID;
         payload.authToken  = authToken;
@@ -125,6 +139,19 @@ export default function APISettings() {
             <Zap className="provider-icon" />
             <span style={{ fontWeight: 700, fontSize: 13 }}>Telnyx</span>
             {provider === 'telnyx' && (
+              <div className="status-badge enabled">
+                <div className="status-dot" /> Active
+              </div>
+            )}
+          </div>
+          <div
+            className={`provider-card ${provider === 'plivo' ? 'active' : ''}`}
+            onClick={() => setProvider('plivo')}
+            style={{ cursor: 'pointer', marginLeft: 12 }}
+          >
+            <Radio className="provider-icon" />
+            <span style={{ fontWeight: 700, fontSize: 13 }}>Plivo</span>
+            {provider === 'plivo' && (
               <div className="status-badge enabled">
                 <div className="status-dot" /> Active
               </div>
@@ -245,6 +272,65 @@ export default function APISettings() {
                 <p style={{ fontSize: 11, color: '#9ca3af', marginTop: 4, marginLeft: 2 }}>
                   Found in your Telnyx portal → Call Control Applications → App ID.
                 </p>
+              </div>
+            </>
+          )}
+
+          {/* ── PLIVO FIELDS ──────────────────────────────────────── */}
+          {provider === 'plivo' && (
+            <>
+              <div style={{
+                background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.28)',
+                borderRadius: 8, padding: '10px 14px', marginBottom: 16, fontSize: 12.5, color: '#34d399',
+              }}>
+                <strong>Plivo Setup:</strong> Find your <strong>Auth ID</strong> and <strong>Auth Token</strong> on the{' '}
+                <a href="https://console.plivo.com/dashboard/" target="_blank" rel="noreferrer" style={{ color: '#6ee7b7', textDecoration: 'underline' }}>
+                  Plivo Console Overview
+                </a>{' '}
+                (stored encrypted AES-256-GCM). After saving, open the <strong>Plivo Numbers</strong> tab and click <strong>Sync from Plivo</strong>.
+              </div>
+
+              <div className="credential-group">
+                <label className="credential-label">Plivo Auth ID</label>
+                <div className="input-container">
+                  <input
+                    id="plivoAuthId"
+                    type="text"
+                    className="credential-input"
+                    value={plivoAuthId}
+                    onChange={e => setPlivoAuthId(e.target.value)}
+                    placeholder="MAxxxxxxxxxxxxxxxxxx (from Plivo Console)"
+                  />
+                </div>
+              </div>
+
+              <div className="credential-group">
+                <label className="credential-label">Plivo Auth Token</label>
+                <div className="input-container">
+                  <input
+                    id="plivoAuthToken"
+                    type={showToken ? 'text' : 'password'}
+                    className="credential-input"
+                    value={plivoAuthToken}
+                    onChange={e => setPlivoAuthToken(e.target.value)}
+                    placeholder="Your Plivo Auth Token (encrypted at rest)"
+                  />
+                  <Eye className="eye-icon" onClick={() => setShowToken(s => !s)} style={{ cursor: 'pointer' }} />
+                </div>
+              </div>
+
+              <div className="credential-group">
+                <label className="credential-label">Plivo App ID <span style={{ fontSize: 11, fontWeight: 400, color: '#9ca3af' }}>(optional — for inbound voice/SMS routing)</span></label>
+                <div className="input-container">
+                  <input
+                    id="plivoAppId"
+                    type="text"
+                    className="credential-input"
+                    value={plivoAppId}
+                    onChange={e => setPlivoAppId(e.target.value)}
+                    placeholder="e.g. 1234567890123456"
+                  />
+                </div>
               </div>
             </>
           )}

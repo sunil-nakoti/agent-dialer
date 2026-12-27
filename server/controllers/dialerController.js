@@ -52,6 +52,13 @@ const getWebhookBaseUrl = () => {
 const { getTenantDb, getConnectionHealth } = require('../db/connectionManager');
 const { getModels } = require('../models/tenantModels');
 const { getTwilioSettings } = require('../utils/twilioService');
+const {
+  buildPlivoDialXml,
+  buildPlivoGetInputXml,
+  buildPlivoPlayHangupXml,
+  buildPlivoSpeakHangupXml,
+  escapeXml,
+} = require('../utils/plivoService');
 const { makeCall, fetchCallDetails, updateCall } = require('../utils/callProvider');
 const { runAllComplianceChecks } = require('../utils/compliance');
 // [Hydrogen 4] Added missing Agent Simulator service import for outbound IVR AI routing (exact Services/ case for Linux)
@@ -207,22 +214,24 @@ exports.createCampaign = async (req, res) => {
       return res.status(400).json({ message: 'callsPerMinute must be between 1 and 60.' });
     }
 
-    const { Campaign, ContactGroup, TwilioNumber, BulkvsNumber, TelnyxNumber, Agent } = getModels(req.tenantDb);
+    const { Campaign, ContactGroup, TwilioNumber, BulkvsNumber, TelnyxNumber, PlivoNumber, Agent } = getModels(req.tenantDb);
     const tenantId = req.tenantId; // Set by tenantMiddleware
 
     const group = await ContactGroup.findById(contactGroup);
     if (!group) return res.status(400).json({ message: 'Invalid contact group.' });
 
-    const [existingTwilio, existingBulkvs, existingTelnyx] = await Promise.all([
+    const [existingTwilio, existingBulkvs, existingTelnyx, existingPlivo] = await Promise.all([
       TwilioNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
       BulkvsNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
       TelnyxNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
+      PlivoNumber.find({ phoneNumber: { $in: callerIds } }, 'phoneNumber').lean(),
     ]);
 
     const allValidNumbers = new Set([
       ...existingTwilio.map(n => n.phoneNumber),
       ...existingBulkvs.map(n => n.phoneNumber),
       ...existingTelnyx.map(n => n.phoneNumber),
+      ...existingPlivo.map(n => n.phoneNumber),
     ]);
 
     if (allValidNumbers.size !== callerIds.length) {
@@ -436,12 +445,16 @@ exports.getVoiceDialerLogsForCampaign = async (req, res) => {
 // @route   GET /api/dialer/outbound-ivr  (Twilio GET webhook)
 exports.outboundIvr = async (req, res) => {
   const voiceResponse = new Twilio.twiml.VoiceResponse();
+  const isPlivoReq = Boolean(req.body?.CallUUID || req.query?.provider === 'plivo');
 
-  const customerPhoneNumber = encodeURIComponent((req.query.customerPhoneNumber || '').trim());
-  const twilioCallerId = encodeURIComponent((req.query.twilioCallerId || '').trim());
+  const rawCustomer = (req.query.customerPhoneNumber || req.body?.To || '').trim();
+  const rawCallerId = (req.query.twilioCallerId || req.body?.From || '').trim();
+  const customerPhoneNumber = encodeURIComponent(rawCustomer);
+  const twilioCallerId = encodeURIComponent(rawCallerId);
   const campaignId = (req.query.campaignId || '').trim();
   const contactId = (req.query.contactId || '').trim();
   const tenantId = (req.query.tenantId || '').trim();
+  const callSid = req.body?.CallSid || req.body?.CallUUID || '';
 
   const decodedPhone = decodeURIComponent(customerPhoneNumber);
   const baseUrl = getWebhookBaseUrl();
@@ -456,7 +469,6 @@ exports.outboundIvr = async (req, res) => {
       const tenantDb = getTenantDb(tenantId);
       const { Contact, Campaign } = getModels(tenantDb);
 
-      // [Hydrogen 4] Original stripped only US ^1: const normalizedPhone = decodedPhone.replace(/\D/g, '').replace(/^1/, '');
       const phoneVariants = extractLookupVariants(decodedPhone);
       if (phoneVariants.length) {
         const contact = await Contact.findOne({
@@ -475,15 +487,39 @@ exports.outboundIvr = async (req, res) => {
           voicemailUrl = campaign.voicemailUrl;
           pressOneLabel = campaign.pressOneLabel || 'our agent';
 
-          // ── Agent-connect mode: skip IVR, bridge directly to agent ──────────
-          // Default is agent-connect; IVR is only used if explicitly set to 'ivr'
           // === Agent Simulator AI override (takes priority) ===
           if (campaign.agentSimEnabled && campaign.agentSimAgentId) {
             try {
               const tenantDbForAI = getTenantDb(tenantId);
               const cfg = await agentSimService.getAgentSimulatorConfig(tenantDbForAI);
               if (cfg) {
-                console.log('[IVR] AI Agent routing: agentId=' + campaign.agentSimAgentId);
+                console.log(`[IVR] AI Agent routing (${isPlivoReq ? 'Plivo' : 'Twilio'}): agentId=` + campaign.agentSimAgentId);
+                if (isPlivoReq) {
+                  const turnData = await agentSimService.requestAiVoiceTurn({
+                    tenantDb: tenantDbForAI,
+                    callSid,
+                    agentId: campaign.agentSimAgentId,
+                    campaignId,
+                    from: rawCustomer,
+                    to: rawCallerId,
+                    isOpening: true,
+                  });
+                  const aiActionUrl = `${baseUrl}/api/dialer/plivo-ai-turn?tenantId=${encodeURIComponent(tenantId)}&agentId=${encodeURIComponent(campaign.agentSimAgentId)}&campaignId=${encodeURIComponent(campaignId)}&from=${encodeURIComponent(rawCustomer)}&to=${encodeURIComponent(rawCallerId)}`;
+                  const recCbUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+                  res.type('text/xml');
+                  return res.send(buildPlivoGetInputXml({
+                    actionUrl: aiActionUrl,
+                    inputType: 'speech',
+                    speakText: turnData?.sayText || 'Hello, how can I help you today?',
+                    voice: turnData?.voice || 'Polly.Joanna-Neural',
+                    executionTimeout: 12,
+                    speechEndTimeout: 2,
+                    speechModel: 'phone_call',
+                    recordCallbackUrl: recCbUrl,
+                    fallbackText: "I didn't hear anything. Thank you, goodbye.",
+                  }));
+                }
+
                 const aiResp = new Twilio.twiml.VoiceResponse();
                 aiResp.redirect(agentSimService.buildSignedAiWebhookUrl({
                   cfg,
@@ -498,17 +534,19 @@ exports.outboundIvr = async (req, res) => {
                 res.type('text/xml');
                 return res.send(aiResp.toString());
               }
+              res.type('text/xml');
+              if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('Our AI voice service is currently offline. Please expect a follow up shortly. Goodbye.'));
               const unconfiguredResp = new Twilio.twiml.VoiceResponse();
               unconfiguredResp.say({ voice: 'Polly.Amy' }, 'Our AI voice service is currently offline. Please expect a follow up shortly. Goodbye.');
               unconfiguredResp.hangup();
-              res.type('text/xml');
               return res.send(unconfiguredResp.toString());
             } catch (aiErr) {
               console.error('[IVR] Agent Simulator routing error:', aiErr.message);
+              res.type('text/xml');
+              if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('We are unable to connect our AI representative right now. Please try again later. Goodbye.'));
               const errResp = new Twilio.twiml.VoiceResponse();
               errResp.say({ voice: 'Polly.Amy' }, 'We are unable to connect our AI representative right now. Please try again later. Goodbye.');
               errResp.hangup();
-              res.type('text/xml');
               return res.send(errResp.toString());
             }
           }
@@ -527,18 +565,20 @@ exports.outboundIvr = async (req, res) => {
             }
 
             if (agentPhone) {
-              // Redirect: dial agent directly instead of playing IVR
+              res.type('text/xml');
+              if (isPlivoReq) {
+                return res.send(buildPlivoDialXml({ callerId: decodeURIComponent(twilioCallerId), number: agentPhone, timeout: 30 }));
+              }
               const connectResp = new Twilio.twiml.VoiceResponse();
               const dial = connectResp.dial({ callerId: decodeURIComponent(twilioCallerId), timeout: 30 });
               dial.number(agentPhone);
-              res.type('text/xml');
               return res.send(connectResp.toString());
             }
-            // No free agent found — politely hang up
+            res.type('text/xml');
+            if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('All agents are currently busy. Please expect a call back shortly.'));
             const busyResp = new Twilio.twiml.VoiceResponse();
             busyResp.say({ voice: 'Polly.Amy' }, 'All agents are currently busy. Please expect a call back shortly.');
             busyResp.hangup();
-            res.type('text/xml');
             return res.send(busyResp.toString());
           }
         }
@@ -554,12 +594,11 @@ exports.outboundIvr = async (req, res) => {
     `&campaignId=${encodeURIComponent(campaignId)}` +
     `&contactId=${encodeURIComponent(contactId)}` +
     `&tenantId=${encodeURIComponent(tenantId)}` +
-    `&firstName=${encodeURIComponent(firstName)}`;
+    `&firstName=${encodeURIComponent(firstName)}` +
+    (isPlivoReq ? '&provider=plivo' : '');
 
-  const gather = voiceResponse.gather({ numDigits: 1, action: actionUrl, method: 'POST', timeout: 15 });
-
+  let resolvedPlayUrl = '';
   if (voicemailUrl) {
-    // Play the MP3 first if local file or external HTTPS URL is valid, then prompt
     const filename = voicemailUrl.startsWith('http')
       ? (() => { try { return new URL(voicemailUrl).pathname; } catch { return voicemailUrl; } })()
       : voicemailUrl;
@@ -567,15 +606,34 @@ exports.outboundIvr = async (req, res) => {
     const isLocalPlay = !voicemailUrl.startsWith('http') || voicemailUrl.includes('/api/upload/play/') || voicemailUrl.includes('/uploads/voicemails/');
     const localFilePath = path.join(__dirname, '../uploads/voicemails', filenameOnly);
     if (isLocalPlay && filenameOnly && fs.existsSync(localFilePath)) {
-      gather.play(`${baseUrl}/api/upload/play/${encodeURIComponent(filenameOnly)}`);
-      gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+      resolvedPlayUrl = `${baseUrl}/api/upload/play/${encodeURIComponent(filenameOnly)}`;
     } else if (!isLocalPlay && /^https?:\/\//i.test(voicemailUrl)) {
-      gather.play(voicemailUrl);
-      gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
+      resolvedPlayUrl = voicemailUrl;
     } else {
       console.warn(`[IVR] Voicemail audio file missing (${filenameOnly}); falling back to TTS prompt.`);
-      gather.say({ voice: 'Polly.Amy' }, `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`);
     }
+  }
+
+  if (isPlivoReq) {
+    res.type('text/xml');
+    return res.send(buildPlivoGetInputXml({
+      actionUrl,
+      inputType: 'dtmf',
+      numDigits: 1,
+      playUrl: resolvedPlayUrl,
+      speakText: resolvedPlayUrl
+        ? `Press 1 to reach ${pressOneLabel}.`
+        : `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`,
+      executionTimeout: 15,
+      fallbackText: "We didn't receive any input. Goodbye.",
+    }));
+  }
+
+  const gather = voiceResponse.gather({ numDigits: 1, action: actionUrl, method: 'POST', timeout: 15 });
+
+  if (resolvedPlayUrl) {
+    gather.play(resolvedPlayUrl);
+    gather.say({ voice: 'Polly.Amy' }, `Press 1 to reach ${pressOneLabel}.`);
   } else {
     gather.say({ voice: 'Polly.Amy' }, `Hi ${firstName}, press 1 to reach ${pressOneLabel}.`);
   }
@@ -590,26 +648,25 @@ exports.outboundIvr = async (req, res) => {
 // @route   POST /api/dialer/process-outbound-ivr
 exports.processOutboundIvr = async (req, res) => {
   const voiceResponse = new Twilio.twiml.VoiceResponse();
-  const { Digits: digit, CallSid: callSid } = req.body;
-  const { customerPhoneNumber, twilioCallerId, campaignId, contactId, tenantId } = req.query;
+  const isPlivoReq = Boolean(req.body?.CallUUID || req.query?.provider === 'plivo');
+  const digit = req.body?.Digits || req.query?.Digits;
+  const callSid = req.body?.CallSid || req.body?.CallUUID;
+  const { twilioCallerId, campaignId, tenantId } = req.query;
 
   let pressOneForwardTo = null;
-  let pressTwoForwardTo = null;
 
   if (tenantId && campaignId) {
     try {
       const tenantDb = getTenantDb(tenantId);
       const { Campaign, CallLog, VoiceDialerLog } = getModels(tenantDb);
 
-      const campaign = await Campaign.findById(campaignId).select('pressOneForwardTo pressTwoForwardTo').lean();
+      const campaign = await Campaign.findById(campaignId).select('pressOneForwardTo').lean();
       if (campaign) {
         pressOneForwardTo = campaign.pressOneForwardTo;
-        pressTwoForwardTo = campaign.pressTwoForwardTo;
       }
 
-      // Update logs based on digit pressed
       const statusUpdate = ['1', '2'].includes(digit) ? 'answered' : null;
-      if (statusUpdate) {
+      if (statusUpdate && callSid) {
         await Promise.all([
           CallLog.findOneAndUpdate({ callSid }, { status: statusUpdate }),
           VoiceDialerLog.findOneAndUpdate({ callSid }, { status: statusUpdate }),
@@ -620,30 +677,118 @@ exports.processOutboundIvr = async (req, res) => {
     }
   }
 
-  const forwardTo = (targetNumber, label) => {
-    if (!targetNumber) {
+  if (digit === '1') {
+    if (!pressOneForwardTo) {
+      res.type('text/xml');
+      if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('Sorry, this option is not available. Goodbye.'));
       voiceResponse.say({ voice: 'Polly.Amy' }, 'Sorry, this option is not available. Goodbye.');
       voiceResponse.hangup();
-      return;
+      return res.send(voiceResponse.toString());
+    }
+    res.type('text/xml');
+    if (isPlivoReq) {
+      return res.send(buildPlivoDialXml({ callerId: decodeURIComponent(twilioCallerId || ''), number: pressOneForwardTo }));
     }
     const dial = voiceResponse.dial({ callerId: decodeURIComponent(twilioCallerId || '') });
-    dial.number(targetNumber);
-  };
-
-  switch (digit) {
-    case '1': forwardTo(pressOneForwardTo, 'pressOne'); break;
-    default:
-      voiceResponse.say({ voice: 'Polly.Amy' }, 'Thank you. Goodbye.');
-      voiceResponse.hangup();
+    dial.number(pressOneForwardTo);
+    return res.send(voiceResponse.toString());
   }
 
   res.type('text/xml');
+  if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('Thank you. Goodbye.'));
+  voiceResponse.say({ voice: 'Polly.Amy' }, 'Thank you. Goodbye.');
+  voiceResponse.hangup();
   res.send(voiceResponse.toString());
 };
 
-// @route   POST /api/dialer/twilio-status-callback
+// @route   POST /api/dialer/plivo-ai-turn
+// Multi-turn Plivo <GetInput inputType="speech"> webhook powered by VoiceAgent AI
+exports.plivoAiTurn = async (req, res) => {
+  const speechText = (req.body?.Speech || req.query?.Speech || '').trim();
+  const callSid = req.body?.CallUUID || req.body?.CallSid || '';
+  const { tenantId, agentId, campaignId = '', from = '', to = '' } = req.query;
+  const baseUrl = getWebhookBaseUrl();
+  res.type('text/xml');
+
+  if (!tenantId || !agentId) {
+    return res.send(buildPlivoSpeakHangupXml('Thank you for your time. Goodbye.'));
+  }
+
+  try {
+    const tenantDb = getTenantDb(tenantId);
+    if (!speechText) {
+      const retryUrl = `${baseUrl}/api/dialer/plivo-ai-turn?tenantId=${encodeURIComponent(tenantId)}&agentId=${encodeURIComponent(agentId)}&campaignId=${encodeURIComponent(campaignId)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+      return res.send(buildPlivoGetInputXml({
+        actionUrl: retryUrl,
+        inputType: 'speech',
+        speakText: "I didn't quite catch that. Could you please repeat?",
+        executionTimeout: 10,
+        speechEndTimeout: 2,
+        speechModel: 'phone_call',
+        fallbackText: 'Thank you for calling. Goodbye.',
+      }));
+    }
+
+    const turnData = await agentSimService.requestAiVoiceTurn({
+      tenantDb,
+      callSid,
+      agentId,
+      campaignId,
+      from,
+      to,
+      speechText,
+    });
+
+    if (turnData?.intent === 'transfer' && turnData?.transferNumber) {
+      return res.send(buildPlivoDialXml({
+        callerId: to || '',
+        number: turnData.transferNumber,
+        introText: turnData.sayText || 'Connecting you with a specialist now.',
+        voice: turnData.voice || 'Polly.Joanna-Neural',
+      }));
+    }
+
+    if (turnData?.intent === 'end') {
+      return res.send(buildPlivoSpeakHangupXml(
+        turnData.sayText || 'Thank you for your time. Goodbye.',
+        turnData.voice || 'Polly.Joanna-Neural'
+      ));
+    }
+
+    const nextUrl = `${baseUrl}/api/dialer/plivo-ai-turn?tenantId=${encodeURIComponent(tenantId)}&agentId=${encodeURIComponent(agentId)}&campaignId=${encodeURIComponent(campaignId)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    return res.send(buildPlivoGetInputXml({
+      actionUrl: nextUrl,
+      inputType: 'speech',
+      speakText: turnData?.sayText || 'Could you please confirm that for me?',
+      voice: turnData?.voice || 'Polly.Joanna-Neural',
+      executionTimeout: 12,
+      speechEndTimeout: 2,
+      speechModel: 'phone_call',
+      fallbackText: 'Thank you for your time. Goodbye.',
+    }));
+  } catch (err) {
+    console.error('[PlivoAI] Turn error:', err.message);
+    return res.send(buildPlivoSpeakHangupXml('Thank you for your time. A team member will follow up with you shortly. Goodbye.'));
+  }
+};
+
+// @route   GET/POST /api/dialer/plivo-voicemail-xml
+exports.plivoVoicemailXml = (req, res) => {
+  const url = String(req.query.url || '').trim();
+  res.type('text/xml');
+  if (!url) return res.send('<Response><Hangup/></Response>');
+  return res.send(buildPlivoPlayHangupXml(url));
+};
+
+// @route   POST /api/dialer/twilio-status-callback  (Twilio + Plivo hangup/status)
 exports.twilioStatusCallback = async (req, res) => {
-  const { CallSid, CallStatus, CallDuration, To, From, RecordingUrl } = req.body;
+  const CallSid = req.body.CallSid || req.body.CallUUID;
+  const rawStatus = String(req.body.CallStatus || req.body.DialBLegStatus || '').toLowerCase();
+  const CallStatus = rawStatus === 'cancel' ? 'canceled' : rawStatus;
+  const CallDuration = req.body.CallDuration ?? req.body.Duration ?? req.body.BillDuration;
+  const To = req.body.To;
+  const From = req.body.From;
+  const RecordingUrl = req.body.RecordingUrl || req.body.RecordUrl;
   const tenantId = req.query.tenantId;
 
   console.log(`[StatusCB] SID=${CallSid}, Status=${CallStatus}, Duration=${CallDuration}, Tenant=${tenantId}`);
@@ -774,6 +919,17 @@ exports.twilioStatusCallback = async (req, res) => {
       await Campaign.findByIdAndUpdate(logEntry.campaignId, { $inc: { contactsCompleted: 1 } });
     }
 
+    // Sync final state back to VoiceAgent if call has terminated
+    if (terminalStates.includes(updateVoiceLog.status || CallStatus) && CallSid) {
+      agentSimService.notifyDialerCallEnded({
+        tenantDb,
+        callSid: CallSid,
+        status: updateVoiceLog.status || CallStatus,
+        duration: updateCallLog.callDuration || 0,
+        campaignId: logEntry?.campaignId?.toString(),
+      }).catch(() => {});
+    }
+
     // Check if campaign is complete
     if (logEntry?.campaignId) {
       const campaign = await Campaign.findById(logEntry.campaignId);
@@ -799,7 +955,9 @@ exports.twilioStatusCallback = async (req, res) => {
 
 // @route   POST /api/dialer/recording-status-callback
 exports.recordingStatusCallback = async (req, res) => {
-  const { CallSid, RecordingUrl, RecordingDuration } = req.body;
+  const CallSid = req.body.CallSid || req.body.CallUUID;
+  const RecordingUrl = req.body.RecordingUrl || req.body.RecordUrl || req.body.recording_url;
+  const RecordingDuration = req.body.RecordingDuration || req.body.RecordDuration;
   const tenantId = req.query.tenantId;
 
   console.log(`[RecordingCB] SID=${CallSid}, Duration=${RecordingDuration}, URL=${RecordingUrl}, Tenant=${tenantId}`);
@@ -811,13 +969,13 @@ exports.recordingStatusCallback = async (req, res) => {
     const { CallLog } = getModels(tenantDb);
 
     if (RecordingUrl) {
-      // [Hydrogen 4] Original: await CallLog.findOneAndUpdate({ callSid: CallSid }, { callRecordingUrl: `${RecordingUrl}.mp3` });
+      const normalizedRecUrl = /\.mp3(\?|$)/i.test(String(RecordingUrl)) ? String(RecordingUrl) : `${RecordingUrl}.mp3`;
       const recFilter = req.query.callLogId
         ? { $or: [{ callSid: CallSid }, { _id: req.query.callLogId }] }
         : { callSid: CallSid };
       await CallLog.findOneAndUpdate(
         recFilter,
-        { callRecordingUrl: `${RecordingUrl}.mp3` } // Add .mp3 extension for direct playback
+        { callRecordingUrl: normalizedRecUrl }
       );
     }
   } catch (err) {
@@ -980,13 +1138,19 @@ const processCampaignCalls = async (campaignId) => {
     return;
   }
 
-  // ── Place the call via the provider abstraction (Twilio or Telnyx) ───────────────
-  let callResult;
+  // ── Place the call via the provider abstraction (Twilio, Telnyx, or Plivo) ─
+  const { getProvider } = require('../utils/callProvider');
+  const { BulkvsNumber, TwilioNumber, TelnyxNumber, PlivoNumber } = getModels(tenantDb);
+  const callerIdNum = queuedLogEntry.callerId;
+  let detectedProvider = null;
+
   try {
-    // validate provider has credentials — throw early with friendly message
-    const { getProvider } = require('../utils/callProvider');
-    const providerName = await getProvider(tenantDb);
-    console.log(`[Worker] Using provider: ${providerName} for campaign ${campaignId}`);
+    const [plivoMatch, telnyxMatch] = await Promise.all([
+      PlivoNumber.findOne({ phoneNumber: callerIdNum }).select('_id').lean(),
+      TelnyxNumber.findOne({ phoneNumber: callerIdNum }).select('_id').lean(),
+    ]);
+    detectedProvider = plivoMatch ? 'plivo' : telnyxMatch ? 'telnyx' : await getProvider(tenantDb);
+    console.log(`[Worker] Using provider: ${detectedProvider} for campaign ${campaignId}`);
   } catch (error) {
     console.error('[Worker] Provider init error:', error.message);
     queuedLogEntry.status = 'failed';
@@ -1004,14 +1168,16 @@ const processCampaignCalls = async (campaignId) => {
       `&twilioCallerId=${encodeURIComponent(queuedLogEntry.callerId)}` +
       `&campaignId=${encodeURIComponent(campaignId)}` +
       `&contactId=${encodeURIComponent(contact._id)}` +
-      `&tenantId=${encodeURIComponent(tenantId)}`;
+      `&tenantId=${encodeURIComponent(tenantId)}` +
+      (detectedProvider === 'plivo' ? '&provider=plivo' : '');
 
     const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
-    const amdCallbackUrl = `${baseUrl}/api/dialer/amd-callback?tenantId=${encodeURIComponent(tenantId)}`;
+    const amdCallbackUrl = `${baseUrl}/api/dialer/amd-callback?tenantId=${encodeURIComponent(tenantId)}${detectedProvider === 'plivo' ? '&provider=plivo' : ''}`;
     const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
 
     // ── Provider-agnostic call creation ─────────────────────────────────
     const call = await makeCall(tenantDb, {
+      provider: detectedProvider,
       to: queuedLogEntry.phoneNumber,
       from: queuedLogEntry.callerId,
       url: ivrUrl,
@@ -1028,15 +1194,13 @@ const processCampaignCalls = async (campaignId) => {
     callLog.callSid = call.sid;
     callLog.status = 'dialing';
 
-    const { BulkvsNumber, TwilioNumber, TelnyxNumber } = getModels(tenantDb);
-    const callerIdNum = queuedLogEntry.callerId;
-
     await Promise.all([
       queuedLogEntry.save(),
       callLog.save(),
       BulkvsNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
       TwilioNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
       TelnyxNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
+      PlivoNumber.updateOne({ phoneNumber: callerIdNum }, { $inc: { dialCount: 1 }, $set: { lastDialedAt: new Date() } }),
     ]);
 
     await Campaign.findByIdAndUpdate(campaignId, { $inc: { contactsCalled: 1 } });
@@ -1263,17 +1427,16 @@ exports.getNumberUsage = async (req, res) => {
 // @access  Public (Twilio webhook)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 exports.amdCallback = async (req, res) => {
-  const { AnsweredBy, CallSid } = req.body;
+  const CallSid = req.body.CallSid || req.body.CallUUID;
+  const AnsweredBy = req.body.AnsweredBy || (String(req.body.Machine || '').toLowerCase() === 'true' ? 'machine_end_beep' : 'human');
+  const isPlivoAmd = Boolean(req.body.CallUUID || req.query.provider === 'plivo');
   const tenantId = req.query.tenantId;
 
-  console.log(`[AMD] CallSid=${CallSid}, AnsweredBy=${AnsweredBy}, Tenant=${tenantId}`);
+  console.log(`[AMD] CallSid=${CallSid}, AnsweredBy=${AnsweredBy}, Provider=${isPlivoAmd ? 'plivo' : 'twilio'}, Tenant=${tenantId}`);
 
-  // Only act on confirmed machine-after-beep — this means the voicemail greeting
-  // has finished and the beep has played. Safe to drop our voicemail now.
   const isMachineAfterBeep = ['machine_end_beep', 'machine_end_silence'].includes(AnsweredBy);
 
   if (!isMachineAfterBeep || !tenantId || !CallSid) {
-    // Human or unknown — IVR gather is already playing. Nothing to do.
     return res.status(204).send();
   }
 
@@ -1281,7 +1444,6 @@ exports.amdCallback = async (req, res) => {
     const tenantDb = getTenantDb(tenantId);
     const { VoiceDialerLog, CallLog } = getModels(tenantDb);
 
-    // Find the campaign via the call SID to get the voicemail URL
     const logEntry = await VoiceDialerLog.findOne({ callSid: CallSid })
       .populate({ path: 'campaignId', select: 'voicemailUrl' })
       .lean();
@@ -1290,13 +1452,14 @@ exports.amdCallback = async (req, res) => {
     const baseUrl = getWebhookBaseUrl();
 
     if (!voicemailUrl) {
-      // No voicemail configured for this campaign — just hang up politely
       console.log(`[AMD] No voicemail URL for campaign of call ${CallSid}. Hanging up.`);
 
-      // Redirect call to hang up
-      await updateCall(tenantDb, CallSid, '<Response><Hangup/></Response>');
+      await updateCall(
+        tenantDb,
+        CallSid,
+        isPlivoAmd ? `${baseUrl}/api/dialer/plivo-voicemail-xml` : '<Response><Hangup/></Response>'
+      );
 
-      // Mark as voicemail-no-message in logs
       await Promise.all([
         VoiceDialerLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
         CallLog.findOneAndUpdate({ callSid: CallSid }, { status: 'voicemail-no-msg' }),
@@ -1305,15 +1468,19 @@ exports.amdCallback = async (req, res) => {
       return res.status(204).send();
     }
 
-    // Build absolute MP3 URL Twilio can fetch
     const filename = voicemailUrl.startsWith('http')
       ? (() => { try { return new URL(voicemailUrl).pathname; } catch { return voicemailUrl; } })()
       : voicemailUrl;
     const filenameOnly = filename.split('/').pop();
     const mp3Url = `${baseUrl}/api/upload/play/${filenameOnly}`;
 
-    // Redirect the live call to play the voicemail then hang up
-    await updateCall(tenantDb, CallSid, `<Response><Play>${mp3Url}</Play><Hangup/></Response>`);
+    await updateCall(
+      tenantDb,
+      CallSid,
+      isPlivoAmd
+        ? `${baseUrl}/api/dialer/plivo-voicemail-xml?url=${encodeURIComponent(mp3Url)}`
+        : `<Response><Play>${mp3Url}</Play><Hangup/></Response>`
+    );
 
     console.log(`[AMD] Voicemail dropped for ${CallSid}: ${mp3Url}`);
 
@@ -1379,11 +1546,11 @@ exports.getManualVoiceToken = async (req, res) => {
     const settings = await Setting.findOne({});
     const provider = (settings?.provider || 'twilio').toLowerCase();
 
-    if (provider === 'telnyx') {
+    if (provider === 'telnyx' || provider === 'plivo') {
       return res.status(200).json({
         supported: false,
-        provider: 'telnyx',
-        reason: 'Browser Mic mode requires Twilio. Switch to "My Phone Bridge" for Telnyx caller IDs.',
+        provider,
+        reason: `Browser Mic mode requires Twilio. Switch to "My Phone Bridge" for ${provider === 'plivo' ? 'Plivo' : 'Telnyx'} caller IDs.`,
       });
     }
 
@@ -1563,13 +1730,15 @@ exports.manualBrowserTwiml = async (req, res) => {
  */
 exports.manualBridgeTwiml = async (req, res) => {
   const voiceResponse = new Twilio.twiml.VoiceResponse();
+  const isPlivoBridge = Boolean(req.body?.CallUUID || req.query?.provider === 'plivo');
   const { tenantId, to, callerId, callLogId, sig } = req.query;
 
   if (!tenantId || !to || !callerId || !callLogId || !verifyBridgeSignature({ tenantId, to, callerId, callLogId, sig })) {
     console.warn(`[ManualBridgeTwiML][Hydrogen 4] Rejected invalid HMAC signature for tenant=${tenantId}`);
+    res.type('text/xml');
+    if (isPlivoBridge) return res.status(403).send(buildPlivoSpeakHangupXml('Unauthorized bridge request. Goodbye.'));
     voiceResponse.say({ voice: 'Polly.Amy' }, 'Unauthorized bridge request. Goodbye.');
     voiceResponse.hangup();
-    res.type('text/xml');
     return res.status(403).send(voiceResponse.toString());
   }
 
@@ -1577,6 +1746,18 @@ exports.manualBridgeTwiml = async (req, res) => {
     const baseUrl = getManualBaseUrl();
     const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
     const actionUrl = `${baseUrl}/api/dialer/manual-dial-complete?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
+
+    res.type('text/xml');
+    if (isPlivoBridge) {
+      return res.send(buildPlivoDialXml({
+        callerId,
+        number: to,
+        actionUrl,
+        recordingCallbackUrl: recCallbackUrl,
+        timeout: 35,
+        introText: 'Connecting your call now.',
+      }));
+    }
 
     voiceResponse.say({ voice: 'Polly.Amy' }, 'Connecting your call now.');
     const dial = voiceResponse.dial({
@@ -1590,13 +1771,13 @@ exports.manualBridgeTwiml = async (req, res) => {
     });
     dial.number(to);
 
-    res.type('text/xml');
     return res.send(voiceResponse.toString());
   } catch (err) {
     console.error('[ManualBridgeTwiML][Hydrogen 4] Error:', err.message);
+    res.type('text/xml');
+    if (isPlivoBridge) return res.status(500).send(buildPlivoSpeakHangupXml('Unable to connect your call. Goodbye.'));
     voiceResponse.say({ voice: 'Polly.Amy' }, 'Unable to connect your call. Goodbye.');
     voiceResponse.hangup();
-    res.type('text/xml');
     return res.status(500).send(voiceResponse.toString());
   }
 };
@@ -1607,7 +1788,11 @@ exports.manualBridgeTwiml = async (req, res) => {
  */
 exports.manualDialComplete = async (req, res) => {
   const { tenantId, callLogId, parentCallSid } = req.query;
-  const { DialCallStatus, DialCallDuration, CallSid, RecordingUrl } = req.body || {};
+  const CallSid = req.body?.CallSid || req.body?.CallUUID;
+  const rawDialStatus = String(req.body?.DialCallStatus || req.body?.DialBLegStatus || req.body?.CallStatus || '').toLowerCase();
+  const DialCallStatus = rawDialStatus === 'cancel' ? 'canceled' : rawDialStatus;
+  const DialCallDuration = req.body?.DialCallDuration ?? req.body?.DialBLegDuration ?? req.body?.Duration ?? req.body?.BillDuration;
+  const RecordingUrl = req.body?.RecordingUrl || req.body?.RecordUrl;
 
   try {
     if (tenantId) {
@@ -1622,12 +1807,15 @@ exports.manualDialComplete = async (req, res) => {
         canceled: 'completed',
       };
       const finalStatus = statusMap[DialCallStatus] || 'completed';
+      const normalizedRec = RecordingUrl
+        ? (/\.mp3(\?|$)/i.test(String(RecordingUrl)) ? String(RecordingUrl) : `${RecordingUrl}.mp3`)
+        : null;
       const filter = callLogId ? { _id: callLogId } : { callSid: parentCallSid || CallSid };
       await CallLog.findOneAndUpdate(filter, {
         status: finalStatus,
         callType: 'manual',
         ...(DialCallDuration && { callDuration: parseInt(DialCallDuration, 10) }),
-        ...(RecordingUrl && { callRecordingUrl: `${RecordingUrl}.mp3` }),
+        ...(normalizedRec && { callRecordingUrl: normalizedRec }),
       });
     }
   } catch (err) {
@@ -1669,7 +1857,16 @@ exports.manualCall = async (req, res) => {
   const tenantDb = req.tenantDb;
 
   try {
-    const { CallLog, DNCContact } = getModels(tenantDb);
+    const { CallLog, DNCContact, PlivoNumber, TelnyxNumber } = getModels(tenantDb);
+    let resolvedProvider = provider;
+    if (!resolvedProvider || !['twilio', 'telnyx', 'plivo'].includes(String(resolvedProvider).toLowerCase())) {
+      const [plivoOwn, telnyxOwn] = await Promise.all([
+        PlivoNumber.findOne({ phoneNumber: callerId }).select('_id').lean(),
+        TelnyxNumber.findOne({ phoneNumber: callerId }).select('_id').lean(),
+      ]);
+      if (plivoOwn) resolvedProvider = 'plivo';
+      else if (telnyxOwn) resolvedProvider = 'telnyx';
+    }
 
     // DNC check (multi-country safe)
     // [Hydrogen 4] Original: const dncEntry = await DNCContact.findOne({ phone: { $in: [normalizedTo, normalizedTo.slice(2)] } }).lean();
@@ -1699,24 +1896,18 @@ exports.manualCall = async (req, res) => {
       `&to=${encodeURIComponent(normalizedTo)}` +
       `&callerId=${encodeURIComponent(callerId)}` +
       `&callLogId=${encodeURIComponent(callLogId)}` +
-      `&sig=${encodeURIComponent(sig)}`;
+      `&sig=${encodeURIComponent(sig)}` +
+      (resolvedProvider === 'plivo' ? '&provider=plivo' : '');
 
     const statusCallbackUrl = `${baseUrl}/api/dialer/twilio-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
     const recCallbackUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}&callLogId=${encodeURIComponent(callLogId)}`;
 
-    // [Hydrogen 4] Call user's bridge phone first; on answer, Twilio/Telnyx fetches bridgeTwimlUrl to dial normalizedTo directly!
-    // Original stub call (did not connect any person):
-    // const call = await makeCall(tenantDb, {
-    //   to: normalizedTo, from: callerId, provider,
-    //   twiml: '<Response><Say voice="Polly.Amy">Connecting your call, please wait.</Say><Pause length="60"/></Response>',
-    //   statusCallback: statusCallbackUrl, recordingStatusCallback: recCallbackUrl, record: true,
-    // });
     let call;
     try {
       call = await makeCall(tenantDb, {
         to: normalizedBridge,
         from: callerId,
-        provider: provider,
+        provider: resolvedProvider,
         url: bridgeTwimlUrl,
         statusCallback: statusCallbackUrl,
         recordingStatusCallback: recCallbackUrl,

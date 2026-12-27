@@ -278,6 +278,7 @@ const inboundCallLogSchema = new mongoose.Schema({
   to:          { type: String, required: true, trim: true },
   forwardedTo: { type: String, trim: true, default: null },
   callSid:     { type: String, unique: true, sparse: true },
+  numberType:  { type: String, enum: ['twilio', 'bulkvs', 'telnyx', 'plivo', 'unknown'], default: 'unknown' },
   status: {
     type: String,
     enum: ['forwarded', 'no-setting', 'inactive', 'failed', 'completed', 'no-answer', 'busy', 'canceled'],
@@ -324,12 +325,17 @@ const settingSchema = new mongoose.Schema({
   },
   authToken:    { type: String, required: [true, 'Auth Token is required'], trim: true },
   byocTrunkSid: { type: String, trim: true, default: null },  // BulkVS BYOC trunk (BC...)
-  provider:     { type: String, enum: ['twilio', 'telnyx'], default: 'twilio' },
+  provider:     { type: String, enum: ['twilio', 'telnyx', 'plivo'], default: 'twilio' },
 
   // Telnyx credentials (used when provider = 'telnyx')
   telnyxApiKey:       { type: String, trim: true, default: null },
   telnyxConnectionId: { type: String, trim: true, default: null }, // TeXML App / SIP Connection ID from Telnyx portal
   telnyxAppId:        { type: String, trim: true, default: null }, // alias for connectionId
+
+  // Plivo credentials (used when provider = 'plivo')
+  plivoAuthId:    { type: String, trim: true, default: null },
+  plivoAuthToken: { type: String, trim: true, default: null }, // AES-256-GCM encrypted at rest
+  plivoAppId:     { type: String, trim: true, default: null }, // optional Plivo Application ID
 
   // BulkVS global forwarding fallback
   bulkvsDefaultForwardTo: { type: String, trim: true, default: '' },
@@ -365,6 +371,9 @@ settingSchema.pre('save', function (next) {
   if (this.isModified('telnyxApiKey') && this.telnyxApiKey) {
     try { this.telnyxApiKey = encryptField(this.telnyxApiKey); } catch (e) { return next(new Error('Failed to encrypt Telnyx API Key.')); }
   }
+  if (this.isModified('plivoAuthToken') && this.plivoAuthToken) {
+    try { this.plivoAuthToken = encryptField(this.plivoAuthToken); } catch (e) { return next(new Error('Failed to encrypt Plivo Auth Token.')); }
+  }
   if (this.agentSimulator?.apiKey && this.isModified('agentSimulator.apiKey')) {
     try { this.agentSimulator.apiKey = encryptField(this.agentSimulator.apiKey); } catch (e) { return next(new Error('Failed to encrypt Agent Simulator API Key.')); }
   }
@@ -376,6 +385,7 @@ settingSchema.pre('findOneAndUpdate', function (next) {
   const set = upd.$set || upd;
   if (set['agentSimulator.apiKey']) set['agentSimulator.apiKey'] = encryptField(set['agentSimulator.apiKey']);
   if (set.telnyxApiKey) set.telnyxApiKey = encryptField(set.telnyxApiKey);
+  if (set.plivoAuthToken) set.plivoAuthToken = encryptField(set.plivoAuthToken);
   next();
 });
 const hydrateSettingSecrets = (doc) => {
@@ -387,6 +397,7 @@ const hydrateSettingSecrets = (doc) => {
     try { doc.twilioApiKeySecret = decrypt(doc.twilioApiKeySecret); } catch { doc.twilioApiKeySecret = null; }
   }
   if (doc.telnyxApiKey) doc.telnyxApiKey = decryptField(doc.telnyxApiKey);
+  if (doc.plivoAuthToken) doc.plivoAuthToken = decryptField(doc.plivoAuthToken);
   if (doc.agentSimulator?.apiKey) doc.agentSimulator.apiKey = decryptField(doc.agentSimulator.apiKey);
 };
 settingSchema.post('findOne', hydrateSettingSecrets);
@@ -565,6 +576,26 @@ const telnyxNumberSchema = new mongoose.Schema({
 telnyxNumberSchema.index({ status: 1 });
 telnyxNumberSchema.index({ phoneNumber: 1 });
 
+// ── PlivoNumber (per-tenant Plivo caller IDs) ──────────────────────────────
+const plivoNumberSchema = new mongoose.Schema({
+  phoneNumber: {
+    type: String, required: true, trim: true, unique: true,
+    match: [/^\+[1-9]\d{6,14}$/, 'Must be E.164 format e.g. +12025551234'],
+  },
+  friendlyName:    { type: String, trim: true, default: '' },
+  appId:           { type: String, trim: true, default: '' }, // optional Plivo Application ID
+  status:          { type: String, enum: ['active', 'inactive'], default: 'active' },
+  forwardTo:       { type: String, trim: true, default: '' },
+  enableRecording: { type: Boolean, default: false },
+  smsEnabled:      { type: Boolean, default: true },
+  voiceEnabled:    { type: Boolean, default: true },
+  dialCount:       { type: Number, default: 0 },
+  lastDialedAt:    { type: Date, default: null },
+  importedAt:      { type: Date, default: Date.now },
+}, { timestamps: true });
+plivoNumberSchema.index({ status: 1 });
+plivoNumberSchema.index({ phoneNumber: 1 });
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  FACTORY FUNCTION
 // ─────────────────────────────────────────────────────────────────────────────
@@ -604,6 +635,7 @@ function getModels(tenantDb) {
   const Setting            = tenantDb.model('Setting',            settingSchema);
   const SmsMessage         = tenantDb.model('SmsMessage',         smsMessageSchema);
   const TelnyxNumber       = tenantDb.model('TelnyxNumber',       telnyxNumberSchema);
+  const PlivoNumber        = tenantDb.model('PlivoNumber',        plivoNumberSchema);
   const TwilioNumber       = tenantDb.model('TwilioNumber',       twilioNumberSchema);
   const VoiceDialerLog     = tenantDb.model('VoiceDialerLog',     voiceDialerLogSchema);
   const FollowUp           = tenantDb.model('FollowUp',           followUpSchema);
@@ -636,6 +668,7 @@ function getModels(tenantDb) {
     Setting,
     SmsMessage,
     TelnyxNumber,
+    PlivoNumber,
     TwilioNumber,
     VoiceDialerLog,
   };

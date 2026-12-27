@@ -10,8 +10,9 @@ const axios     = require('axios');
 const { getModels } = require('../models/tenantModels');
 const { getTwilioSettings } = require('../utils/twilioService');
 const { getTelnyxSettings } = require('../utils/telnyxService');
+const { getPlivoSettings, buildPlivoAuthHeader } = require('../utils/plivoService');
 
-const ALLOWED_RECORDING_HOSTS = /^(?:api\.twilio\.com|media\.twiliocdn\.com|[a-z0-9-]+\.twiliocdn\.com|api\.telnyx\.com)$/i;
+const ALLOWED_RECORDING_HOSTS = /^(?:api\.twilio\.com|media\.twiliocdn\.com|[a-z0-9-]+\.twiliocdn\.com|api\.telnyx\.com|media\.plivo\.com|[a-z0-9-]+\.plivo\.com|s3\.amazonaws\.com)$/i;
 
 const formatDuration = (seconds) => {
   const n = parseInt(seconds, 10);
@@ -150,6 +151,11 @@ exports.streamRecording = async (req, res) => {
       const telnyxCfg = await getTelnyxSettings(req.tenantDb);
       if (telnyxCfg?.apiKey) {
         headers.Authorization = `Bearer ${telnyxCfg.apiKey}`;
+      }
+    } else if (parsedUrl.hostname.endsWith('plivo.com')) {
+      const plivoCfg = await getPlivoSettings(req.tenantDb);
+      if (plivoCfg?.authId && plivoCfg?.authToken) {
+        headers.Authorization = buildPlivoAuthHeader(plivoCfg.authId, plivoCfg.authToken);
       }
     }
 

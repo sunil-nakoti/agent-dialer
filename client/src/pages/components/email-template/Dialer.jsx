@@ -20,6 +20,7 @@ export default function AutoDialer() {
   const [allTwilioNumbers, setAllTwilioNumbers] = useState([]);
   const [allBulkvsNumbers, setAllBulkvsNumbers] = useState([]); // BulkVS active caller IDs
   const [allTelnyxNumbers, setAllTelnyxNumbers] = useState([]); // Telnyx caller IDs
+  const [allPlivoNumbers, setAllPlivoNumbers] = useState([]);   // Plivo caller IDs
   const [selectedCallerIds, setSelectedCallerIds] = useState([]); // Array for selected caller IDs
   const [agents, setAgents] = useState([]);
   const [newCampaign, setNewCampaign] = useState({
@@ -123,6 +124,17 @@ export default function AutoDialer() {
     }
   }, []);
 
+  const fetchPlivoNumbers = useCallback(async () => {
+    try {
+      const response = await apiClient.get(`/api/plivo-numbers`);
+      const numbers = response.data.numbers || [];
+      setAllPlivoNumbers(Array.isArray(numbers) ? numbers : []);
+    } catch (err) {
+      console.error("Error fetching Plivo numbers:", err);
+      setAllPlivoNumbers([]);
+    }
+  }, []);
+
   const fetchAgents = useCallback(async () => {
     try {
       let url = `/api/agents`;
@@ -183,6 +195,7 @@ export default function AutoDialer() {
     fetchTwilioNumbers();
     fetchBulkvsNumbers();
     fetchTelnyxNumbers();
+    fetchPlivoNumbers();
     if (currentUser._id) {
       fetchAgents();
     }
@@ -199,6 +212,7 @@ export default function AutoDialer() {
     fetchTwilioNumbers,
     fetchBulkvsNumbers,
     fetchTelnyxNumbers,
+    fetchPlivoNumbers,
     fetchAgents,
     fetchStats,
     currentUser._id
@@ -413,11 +427,12 @@ export default function AutoDialer() {
     }
   };
 
-  // Merge Twilio + BulkVS + Telnyx numbers into one list; exclude already-selected ones
+  // Merge Twilio + BulkVS + Telnyx + Plivo numbers into one list; exclude already-selected ones
   const allCallerIdOptions = [
     ...allTwilioNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Twilio]`, source: 'twilio' })),
     ...allBulkvsNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [BulkVS]`, source: 'bulkvs' })),
     ...allTelnyxNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Telnyx]`, source: 'telnyx' })),
+    ...allPlivoNumbers.map(n => ({ phoneNumber: n.phoneNumber, label: `${n.phoneNumber} [Plivo]`, source: 'plivo' })),
   ];
   const availableTwilioNumbers = allCallerIdOptions.filter(
     (n) => !selectedCallerIds.includes(n.phoneNumber)
@@ -570,6 +585,9 @@ export default function AutoDialer() {
         <div className="left-panel">
           <div className="panel-content">
             <h2>New Campaign</h2>
+            <p style={{ fontSize: 12, opacity: 0.72, marginBottom: 14, lineHeight: 1.45 }}>
+              <strong>Quick Guide:</strong> Select one or more Caller IDs, pick your Contact Group and Country Prefix (+1 default, or +91 for India), then choose either a Live Agent / AI Agent or an MP3 Voicemail before launching.
+            </p>
 
             <div className="form-group">
               <label>Campaign Title</label>

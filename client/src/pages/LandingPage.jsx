@@ -105,7 +105,7 @@ const SERVICES = [
   {
     icon: '🔌', bg: 'pu', badge: 'core',
     title: 'Multi-Provider Support',
-    desc: 'Twilio for enterprise reliability, BulkVS for BYOC cost savings, or Telnyx for high-volume outbound — switch providers at any time without changing a single webhook.',
+    desc: 'Twilio for enterprise reliability, BulkVS for BYOC cost savings, Plivo for global voice & SMS, or Telnyx for high-volume outbound — switch providers at any time without changing a single webhook.',
   },
   {
     icon: '⚖️', bg: 'ye', badge: 'core',
@@ -130,7 +130,7 @@ const SERVICES = [
 ];
 
 const STEPS = [
-  { num: '1', title: 'Connect Your Carrier', desc: 'Enter your Twilio, BulkVS, or Telnyx credentials in Settings. Auto-configures webhooks in under 5 minutes.' },
+  { num: '1', title: 'Connect Your Carrier', desc: 'Enter your Twilio, BulkVS, Telnyx, or Plivo credentials in Settings. Auto-configures webhooks in under 5 minutes.' },
   { num: '2', title: 'Import Contacts & Agents', desc: 'Upload contact groups via CSV. Add agents, set their roles, and optionally assign default campaigns.' },
   { num: '3', title: 'Launch a Campaign', desc: 'Select contact list, caller ID pool, calls-per-minute, and agent pool. Hit Start and your campaign is live.' },
   { num: '4', title: 'Agents Handle Live Calls', desc: 'When a customer picks up, your agent is connected in under 1 second. Full call controls and logging built in.' },
@@ -148,6 +148,17 @@ function Toast({ msg, type, onClose }) {
       <button onClick={onClose} style={{ marginLeft: 'auto', background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: 16 }}>✕</button>
     </div>
   );
+}
+
+function formatDynamicPlanFeature(text, plan) {
+  if (!text) return '';
+  if (typeof plan?.maxAgents === 'number' && /\bagent\s*seats?\b|\bunlimited\s*agents?\b/i.test(text)) {
+    return plan.maxAgents >= 999 ? 'Unlimited agents' : `${plan.maxAgents} Agent seat${plan.maxAgents === 1 ? '' : 's'}`;
+  }
+  if (typeof plan?.maxCampaigns === 'number' && /\bactive\s*campaigns?\b|\bunlimited\s*campaigns?\b/i.test(text)) {
+    return plan.maxCampaigns >= 999 ? 'Unlimited campaigns' : `${plan.maxCampaigns} Active campaign${plan.maxCampaigns === 1 ? '' : 's'}`;
+  }
+  return text;
 }
 
 // ── Pricing Card ──────────────────────────────────────────────────────────────
@@ -189,7 +200,7 @@ function PricingCard({ plan }) {
           {(plan.features || []).map((f, i) => (
             <li key={i} className={f.included ? 'included' : ''}>
               <span className="lp-check">{f.included ? '✓' : '–'}</span>
-              {f.text}
+              {formatDynamicPlanFeature(f.text, plan)}
               {f.soon && <span className="lp-soon-tag">Soon</span>}
             </li>
           ))}
@@ -419,7 +430,7 @@ const LandingPage = () => {
     '@type': 'SoftwareApplication',
     name: 'BYOC Dialer',
     applicationCategory: 'BusinessApplication',
-    description: 'Cloud-based auto dialer with manual dialing, bulk SMS, voicemail drop, follow-up scheduling, and multi-provider support (Twilio, BulkVS, Telnyx).',
+    description: 'Cloud-based auto dialer with manual dialing, bulk SMS, voicemail drop, follow-up scheduling, and multi-provider support (Twilio, BulkVS, Telnyx, Plivo).',
     offers: plans.map(p => ({ '@type': 'Offer', name: p.label, price: p.price, priceCurrency: 'USD' })),
   };
 
@@ -427,13 +438,13 @@ const LandingPage = () => {
     <>
       <Helmet>
         <title>BYOC Dialer — Auto Dialer, Bulk SMS & Voicemail Drop Platform</title>
-        <meta name="description" content="BYOC Dialer: cloud-based auto dialer with manual calling, bulk SMS, voicemail drop, follow-up scheduling, inbound routing, and support for Twilio, BulkVS & Telnyx. DNC compliant." />
-        <meta name="keywords" content="auto dialer, BYOC dialer, bulk SMS, voicemail drop, cloud dialer, Twilio, BulkVS, Telnyx, follow-up scheduler, outbound calling, sales dialer, contact center" />
+        <meta name="description" content="BYOC Dialer: cloud-based auto dialer with manual calling, bulk SMS, voicemail drop, follow-up scheduling, inbound routing, and support for Twilio, BulkVS, Telnyx & Plivo. DNC compliant." />
+        <meta name="keywords" content="auto dialer, BYOC dialer, bulk SMS, voicemail drop, cloud dialer, Twilio, BulkVS, Telnyx, Plivo, follow-up scheduler, outbound calling, sales dialer, contact center" />
         <meta name="robots" content="index, follow" />
         <link rel="canonical" href={`https://${APP_URL}/home`} />
         <meta property="og:type" content="website" />
         <meta property="og:title" content="BYOC Dialer — Auto Dialer, Bulk SMS & Voicemail Drop" />
-        <meta property="og:description" content="Cloud auto dialer with Twilio, BulkVS and Telnyx. Bulk SMS, voicemail drop, follow-up scheduler, inbound routing." />
+        <meta property="og:description" content="Cloud auto dialer with Twilio, BulkVS, Telnyx and Plivo. Bulk SMS, voicemail drop, follow-up scheduler, inbound routing." />
         <meta property="og:url" content={`https://${APP_URL}/home`} />
         <script type="application/ld+json">{JSON.stringify(jsonLd)}</script>
       </Helmet>
@@ -473,7 +484,7 @@ const LandingPage = () => {
               Sales Teams
             </h1>
             <p className="lp-hero-sub">
-              Auto-dial thousands of contacts, drop voicemails instantly, send bulk SMS, and schedule follow-ups — all from one platform. Bring your own carrier: Twilio, BulkVS, or Telnyx.
+              Auto-dial thousands of contacts, drop voicemails instantly, send bulk SMS, and schedule follow-ups — all from one platform. Bring your own carrier: Twilio, BulkVS, Telnyx, or Plivo.
             </p>
             <div className="lp-hero-ctas">
               <a href="#enquiry" className="lp-btn lp-btn-primary lp-btn-lg" onClick={scrollTo('enquiry')}>Get a Free Demo →</a>
@@ -490,7 +501,7 @@ const LandingPage = () => {
                 <div className="lp-stat-label">Agent connect time</div>
               </div>
               <div>
-                <div className="lp-stat-num">3</div>
+                <div className="lp-stat-num">4</div>
                 <div className="lp-stat-label">Telephony providers</div>
               </div>
               <div>
@@ -539,7 +550,7 @@ const LandingPage = () => {
             'Isolated Databases Per Tenant',
             'No Setup Fees',
             'Cancel Anytime',
-            'Twilio · BulkVS · Telnyx',
+            'Twilio · BulkVS · Telnyx · Plivo',
             'Bulk SMS Ready',
             'Voicemail Drop Built In',
           ].map((t, i) => (
@@ -587,6 +598,7 @@ const LandingPage = () => {
               { icon: '📡', name: 'Twilio',  sub: 'Enterprise reliability & scale' },
               { icon: '📞', name: 'BulkVS',  sub: 'Cost-effective BYOC SIP trunking' },
               { icon: '⚡', name: 'Telnyx',  sub: 'High-volume outbound calling' },
+              { icon: '📻', name: 'Plivo',   sub: 'Global voice & SMS carrier APIs' },
             ].map((p, i) => (
               <div key={i} className="lp-provider-chip">
                 <span>{p.icon}</span>
@@ -657,7 +669,7 @@ const LandingPage = () => {
             <div className="lp-footer-brand">
               <div className="logo">BYOC <span className="dot">Dialer</span></div>
               <p>
-                Cloud-based auto dialer with bulk SMS, voicemail drop, and follow-up scheduling. Supports Twilio, BulkVS, and Telnyx. Built for high-velocity sales teams.
+                Cloud-based auto dialer with bulk SMS, voicemail drop, and follow-up scheduling. Supports Twilio, BulkVS, Telnyx, and Plivo. Built for high-velocity sales teams.
               </p>
             </div>
             <nav className="lp-footer-col" aria-label="Product links">
@@ -688,7 +700,7 @@ const LandingPage = () => {
           </div>
           <div className="lp-footer-bottom">
             <span>© {new Date().getFullYear()} BYOC Dialer. All rights reserved.</span>
-            <span>Powered by Twilio · BulkVS · Telnyx</span>
+            <span>Powered by Twilio · BulkVS · Telnyx · Plivo</span>
           </div>
         </div>
       </footer>

@@ -270,6 +270,9 @@ export default function SmsInbox() {
           <div className="subtitle">
             Centralized messaging dashboard — manage replies across all your telephony numbers
           </div>
+          <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
+            <strong>Tip:</strong> Select a number on the left to view threads, click <strong>+ New Message</strong> to text directly, or use <strong>Connect AI Agent</strong> for automatic or AI-drafted replies (handles STOP/HELP automatically).
+          </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button

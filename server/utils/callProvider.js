@@ -6,19 +6,21 @@
 // Supported providers:
 //   'twilio'  — Twilio REST API (default, existing behaviour)
 //   'telnyx'  — Telnyx Call Control + TeXML
+//   'plivo'   — Plivo REST API v1 + Plivo XML
 //
-// Both return the same shape: { sid, status }
+// All return the same shape: { sid, status }
 //
 'use strict';
 
 const { getModels }      = require('../models/tenantModels');
 const { getTwilioSettings } = require('./twilioService');
 const { makeTelnyxCall }    = require('./telnyxService');
+const { makePlivoCall, fetchPlivoCallDetails, updatePlivoCall } = require('./plivoService');
 
 /**
- * Determines which provider this tenant uses.
+ * Determines which provider this tenant uses (or explicit callerId carrier).
  * @param {mongoose.Connection} tenantDb
- * @returns {Promise<'twilio'|'telnyx'>}
+ * @returns {Promise<'twilio'|'telnyx'|'plivo'>}
  */
 const getProvider = async (tenantDb) => {
   try {
@@ -51,6 +53,9 @@ const makeCall = async (tenantDb, params) => {
 
   if (provider === 'telnyx') {
     return await makeTelnyxCall(tenantDb, params);
+  }
+  if (provider === 'plivo') {
+    return await makePlivoCall(tenantDb, params);
   }
 
   // ─── Default: Twilio ─────────────────────────────────────────────────────
@@ -109,6 +114,9 @@ const fetchCallDetails = async (tenantDb, callSid) => {
     // Telnyx doesn't expose per-call cost via API yet — return null gracefully
     return null;
   }
+  if (provider === 'plivo') {
+    return await fetchPlivoCallDetails(tenantDb, callSid);
+  }
 
   try {
     const settings = await getTwilioSettings(tenantDb);
@@ -133,7 +141,7 @@ const fetchCallDetails = async (tenantDb, callSid) => {
  * @param {string} callSid
  * @param {string} twiml  inline TwiML/TeXML
  */
-const updateCall = async (tenantDb, callSid, twiml) => {
+const updateCall = async (tenantDb, callSid, twimlOrUrl) => {
   const provider = await getProvider(tenantDb);
   if (provider === 'telnyx') {
     // Telnyx doesn't support inline TwiML update via API in the same way.
@@ -141,11 +149,18 @@ const updateCall = async (tenantDb, callSid, twiml) => {
     console.log(`[CallProvider] Telnyx: inline call update not supported yet for ${callSid}`);
     return;
   }
+  if (provider === 'plivo') {
+    if (String(twimlOrUrl || '').startsWith('http')) {
+      return await updatePlivoCall(tenantDb, callSid, twimlOrUrl);
+    }
+    console.log(`[CallProvider] Plivo updateCall requires aleg_url for ${callSid}`);
+    return;
+  }
 
   const settings = await getTwilioSettings(tenantDb);
   const twilio   = require('twilio');
   const client   = twilio(settings.accountSID, settings.authToken);
-  await client.calls(callSid).update({ twiml });
+  await client.calls(callSid).update({ twiml: twimlOrUrl });
 };
 
 module.exports = { makeCall, fetchCallDetails, updateCall, getProvider };

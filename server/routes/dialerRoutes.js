@@ -11,6 +11,8 @@ const {
   recordingStatusCallback,
   outboundIvr,
   processOutboundIvr,
+  plivoAiTurn,
+  plivoVoicemailXml,
   getVoiceDialerLogsForCampaign,
   getNumberUsage,
   amdCallback,
@@ -43,6 +45,8 @@ router.post('/manual-dial-complete', manualDialComplete);
 // Twilio cannot send a JWT. tenantId is embedded in callback URLs at campaign creation.
 router.route('/outbound-ivr').get(outboundIvr).post(outboundIvr);
 router.route('/process-outbound-ivr').get(processOutboundIvr).post(processOutboundIvr);
+router.route('/plivo-ai-turn').get(plivoAiTurn).post(plivoAiTurn);
+router.route('/plivo-voicemail-xml').get(plivoVoicemailXml).post(plivoVoicemailXml);
 router.post('/twilio-status-callback',    twilioStatusCallback);
 router.post('/recording-status-callback', recordingStatusCallback);
 // AMD async callback — Twilio posts here when answering machine is detected

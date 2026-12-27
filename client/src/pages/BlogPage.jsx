@@ -150,7 +150,7 @@ function PublicFooter() {
           <div className="lp-footer-brand">
             <div className="logo">BYOC <span className="dot">Dialer</span></div>
             <p>
-              Cloud-based auto dialer with bulk SMS, voicemail drop, AI voice agents, and follow-up scheduling. Supports Twilio, BulkVS, and Telnyx.
+              Cloud-based auto dialer with bulk SMS, voicemail drop, AI voice agents, and follow-up scheduling. Supports Twilio, BulkVS, Telnyx, and Plivo.
             </p>
           </div>
           <nav className="lp-footer-col" aria-label="Product links">
@@ -179,7 +179,7 @@ function PublicFooter() {
         </div>
         <div className="lp-footer-bottom">
           <span>© {new Date().getFullYear()} BYOC Dialer. All rights reserved.</span>
-          <span>Powered by Twilio · BulkVS · Telnyx</span>
+          <span>Powered by Twilio · BulkVS · Telnyx · Plivo</span>
         </div>
       </div>
     </footer>

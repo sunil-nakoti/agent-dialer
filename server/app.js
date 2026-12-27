@@ -83,6 +83,7 @@ const smsRoutes = require('./routes/smsRoutes');
 const bulkvsNumberRoutes = require('./routes/bulkvsNumberRoutes');
 const followUpRoutes     = require('./routes/followUpRoutes');
 const telnyxNumberRoutes = require('./routes/telnyxNumberRoutes');
+const plivoNumberRoutes  = require('./routes/plivoNumberRoutes');
 const agentSimRoutes = require('./routes/agentSimRoutes');
 
 // Apply API routes
@@ -107,8 +108,9 @@ app.use('/api/super-admin', superAdminRoutes);
 // Payment API (Stripe sessions / PayPal subscriptions)
 app.use('/api/payments', paymentRouter);
 
-// SMS inbox + webhook (webhook is public — Twilio posts without auth)
+// SMS inbox + webhook (webhooks are public — Twilio & Plivo post without auth)
 app.post('/api/sms/webhook', smsRoutes.webhookHandler);
+app.post('/api/sms/plivo-webhook', smsRoutes.webhookHandler);
 app.use('/api/sms', smsRoutes);
 
 // BulkVS caller IDs (per-tenant import/manage)
@@ -116,6 +118,9 @@ app.use('/api/bulkvs-numbers', bulkvsNumberRoutes);
 
 // Telnyx caller IDs (per-tenant manage)
 app.use('/api/telnyx-numbers', telnyxNumberRoutes);
+
+// Plivo caller IDs (per-tenant manage)
+app.use('/api/plivo-numbers', plivoNumberRoutes);
 
 // Follow-up scheduling + tracking
 app.use('/api/followups', followUpRoutes);

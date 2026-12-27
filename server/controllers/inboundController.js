@@ -27,42 +27,54 @@ const { getTenantDb } = require('../db/connectionManager');
 const { getModels } = require('../models/tenantModels');
 // [Hydrogen 4] Exact Services/ case for Linux compatibility (Original: require('../services/agentSimulatorService'))
 const agentSimService = require('../Services/agentSimulatorService');
+const {
+  buildPlivoDialXml,
+  buildPlivoGetInputXml,
+  buildPlivoSpeakHangupXml,
+  escapeXml,
+} = require('../utils/plivoService');
 
 // ─── handleInboundCall ────────────────────────────────────────────────────────
 // @route   POST /api/inbound/handle
 // @access  Public (Twilio webhook)
 exports.handleInboundCall = async (req, res) => {
-  const { From, To, CallSid } = req.body;
-  const tenantId = req.query.tenantId; // Embedded in the Twilio webhook URL
+  const From = req.body.From || req.query.From || '';
+  const To = req.body.To || req.query.To || '';
+  const CallSid = req.body.CallSid || req.body.CallUUID || '';
+  const isPlivoReq = Boolean(req.body.CallUUID || req.query.provider === 'plivo');
+  const tenantId = req.query.tenantId; // Embedded in the webhook URL
 
-  console.log(`[Inbound] Incoming call: From=${From}, To=${To}, SID=${CallSid}, Tenant=${tenantId}`);
+  console.log(`[Inbound] Incoming call (${isPlivoReq ? 'Plivo' : 'Twilio'}): From=${From}, To=${To}, SID=${CallSid}, Tenant=${tenantId}`);
 
   const voiceResponse = new Twilio.twiml.VoiceResponse();
 
   if (!tenantId) {
     console.error('[Inbound] No tenantId in webhook URL — cannot route call.');
+    res.type('text/xml');
+    if (isPlivoReq) return res.send(buildPlivoSpeakHangupXml('This number is not configured. Goodbye.'));
     voiceResponse.say('This number is not configured. Goodbye.');
     voiceResponse.hangup();
-    res.type('text/xml');
     return res.send(voiceResponse.toString());
   }
 
   try {
     const tenantDb = getTenantDb(tenantId);
-    const { InboundSetting, InboundCallLog, TwilioNumber, BulkvsNumber } = getModels(tenantDb);
+    const { InboundSetting, InboundCallLog, TwilioNumber, BulkvsNumber, PlivoNumber } = getModels(tenantDb);
+    const normalizeNum = (n) => (String(n || '').startsWith('+') ? String(n) : `+${String(n || '').replace(/\D/g, '')}`);
+    const toNormalized = normalizeNum(To);
 
     // Detect which type of number received the call (for the combined log)
-    const [twilioMatch, bulkvsMatch] = await Promise.all([
-      TwilioNumber.findOne({ phoneNumber: To }).lean(),
-      BulkvsNumber.findOne({ phoneNumber: To }).lean(),
+    const [twilioMatch, bulkvsMatch, plivoMatch] = await Promise.all([
+      TwilioNumber.findOne({ phoneNumber: { $in: [To, toNormalized] } }).lean(),
+      BulkvsNumber.findOne({ phoneNumber: { $in: [To, toNormalized] } }).lean(),
+      PlivoNumber.findOne({ phoneNumber: { $in: [To, toNormalized] } }).lean(),
     ]);
-    const numberType = twilioMatch ? 'twilio' : bulkvsMatch ? 'bulkvs' : 'unknown';
+    const numberType = twilioMatch ? 'twilio' : bulkvsMatch ? 'bulkvs' : (plivoMatch || isPlivoReq) ? 'plivo' : 'unknown';
+    const isPlivo = isPlivoReq || numberType === 'plivo';
 
-    const setting = await InboundSetting.findOne({ twilioNumber: To });
+    const setting = await InboundSetting.findOne({ twilioNumber: { $in: [To, toNormalized] } });
 
     // === Agent Simulator AI Routing ===
-    // [Hydrogen 4] Original skipped isActive check and InboundCallLog insert:
-    // if (setting && setting.agentSimEnabled && setting.agentSimAgentId) {
     if (setting && setting.isActive !== false && setting.agentSimEnabled && setting.agentSimAgentId) {
       try {
         const cfg = await agentSimService.getAgentSimulatorConfig(tenantDb);
@@ -75,6 +87,33 @@ exports.handleInboundCall = async (req, res) => {
             numberType,
             status: 'forwarded',
           }).catch(err => console.error('[Inbound][Hydrogen 4] Failed to log AI call:', err.message));
+
+          if (isPlivo) {
+            const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'https://novadial.nksny.com';
+            const turnData = await agentSimService.requestAiVoiceTurn({
+              tenantDb,
+              callSid: CallSid,
+              agentId: setting.agentSimAgentId,
+              from: From || '',
+              to: To || '',
+              isOpening: true,
+            });
+            const actionUrl = `${baseUrl}/api/dialer/plivo-ai-turn?tenantId=${encodeURIComponent(tenantId)}&agentId=${encodeURIComponent(setting.agentSimAgentId)}&from=${encodeURIComponent(From)}&to=${encodeURIComponent(To)}`;
+            const recCbUrl = `${baseUrl}/api/dialer/recording-status-callback?tenantId=${encodeURIComponent(tenantId)}`;
+            res.type('text/xml');
+            return res.send(buildPlivoGetInputXml({
+              actionUrl,
+              inputType: 'speech',
+              speakText: turnData?.sayText || 'Hello, thank you for calling. How can I help you today?',
+              voice: turnData?.voice || 'Polly.Joanna-Neural',
+              executionTimeout: 12,
+              speechEndTimeout: 2,
+              speechModel: 'phone_call',
+              recordCallbackUrl: recCbUrl,
+              fallbackText: "I didn't catch that. Thank you for calling. Goodbye.",
+            }));
+          }
+
           const aiResp = new Twilio.twiml.VoiceResponse();
           aiResp.redirect(agentSimService.buildSignedAiWebhookUrl({
             cfg,
@@ -96,7 +135,6 @@ exports.handleInboundCall = async (req, res) => {
 
     if (!setting || !setting.isActive) {
       console.warn(`[Inbound] No active setting for ${To} (tenant=${tenantId}). Hanging up.`);
-      voiceResponse.hangup();
 
       await InboundCallLog.create({
         from: From, to: To, forwardedTo: null,
@@ -106,11 +144,11 @@ exports.handleInboundCall = async (req, res) => {
       }).catch(err => console.error('[Inbound] Failed to log call:', err.message));
 
       res.type('text/xml');
+      if (isPlivo) return res.send('<Response><Hangup/></Response>');
+      voiceResponse.hangup();
       return res.send(voiceResponse.toString());
     }
 
-    // Build the status callback URL with tenantId embedded
-    // [Hydrogen 4] Original: const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'https://byocdialer.nksny.com';
     const baseUrl = process.env.TWILIO_WEBHOOK_BASE_URL || process.env.PUBLIC_URL || 'https://novadial.nksny.com';
     const statusCallbackUrl =
       `${baseUrl}/api/inbound/status-callback` +
@@ -120,14 +158,6 @@ exports.handleInboundCall = async (req, res) => {
       `&from=${encodeURIComponent(From)}` +
       `&to=${encodeURIComponent(To)}`;
 
-    const dial = voiceResponse.dial({
-      callerId: To,
-      action: statusCallbackUrl,
-      method: 'POST',
-      timeout: 30,
-    });
-    dial.number(setting.forwardTo);
-
     await InboundCallLog.create({
       from: From, to: To,
       forwardedTo: setting.forwardTo,
@@ -136,15 +166,33 @@ exports.handleInboundCall = async (req, res) => {
       status: 'forwarded',
     }).catch(err => console.error('[Inbound] Failed to log forwarded call:', err.message));
 
-    console.log(`[Inbound] Forwarding ${From} → ${setting.forwardTo} (tenant=${tenantId})`);
+    console.log(`[Inbound] Forwarding ${From} → ${setting.forwardTo} (tenant=${tenantId}, provider=${isPlivo ? 'plivo' : 'twilio'})`);
 
     res.type('text/xml');
+    if (isPlivo) {
+      return res.send(buildPlivoDialXml({
+        callerId: toNormalized || To,
+        number: setting.forwardTo,
+        actionUrl: statusCallbackUrl,
+        timeout: 30,
+      }));
+    }
+
+    const dial = voiceResponse.dial({
+      callerId: To,
+      action: statusCallbackUrl,
+      method: 'POST',
+      timeout: 30,
+    });
+    dial.number(setting.forwardTo);
+
     return res.send(voiceResponse.toString());
 
   } catch (error) {
     console.error('[Inbound] Error handling inbound call:', error);
-    voiceResponse.hangup();
     res.type('text/xml');
+    if (isPlivoReq) return res.send('<Response><Hangup/></Response>');
+    voiceResponse.hangup();
     return res.send(voiceResponse.toString());
   }
 };
@@ -153,7 +201,9 @@ exports.handleInboundCall = async (req, res) => {
 // @route   POST /api/inbound/status-callback
 // @access  Public (Twilio webhook)
 exports.inboundStatusCallback = async (req, res) => {
-  const { DialCallStatus, DialCallDuration, CallSid } = req.body;
+  const CallSid = req.body.CallSid || req.body.CallUUID;
+  const DialCallStatus = req.body.DialCallStatus || req.body.CallStatus || req.body.DialBLegStatus;
+  const DialCallDuration = req.body.DialCallDuration || req.body.Duration || req.body.BillDuration || req.body.DialBLegDuration;
   const { tenantId } = req.query; // Embedded in the action URL by handleInboundCall
 
   console.log(`[Inbound] Status callback: CallSid=${CallSid}, Status=${DialCallStatus}, Tenant=${tenantId}`);
@@ -276,7 +326,7 @@ exports.getInboundCallLogs = async (req, res) => {
 
     // Optional filters
     const filter = {};
-    if (req.query.numberType && ['twilio', 'bulkvs', 'unknown'].includes(req.query.numberType)) {
+    if (req.query.numberType && ['twilio', 'bulkvs', 'telnyx', 'plivo', 'unknown'].includes(req.query.numberType)) {
       filter.numberType = req.query.numberType;
     }
     if (req.query.search) {

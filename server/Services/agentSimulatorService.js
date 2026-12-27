@@ -57,6 +57,54 @@ const requestAiSmsReply = async ({ tenantDb, from, to, body, agentId, threadHist
 };
 
 /**
+ * Request an AI Voice Turn (opening greeting or speech response) for non-Twilio carriers (Plivo).
+ */
+const requestAiVoiceTurn = async ({ tenantDb, callSid, agentId, campaignId, from, to, speechText = '', isOpening = false }) => {
+    const config = await getAgentSimulatorConfig(tenantDb);
+    if (!config) {
+        throw new Error('Agent Simulator is not enabled or configured for this account.');
+    }
+
+    const res = await axios.post(
+        `${config.baseUrl}/api/twilio/voice-turn`,
+        { callSid, agentId, campaignId, from, to, speechText, isOpening },
+        {
+            headers: {
+                'X-Api-Key': config.apiKey,
+                'Content-Type': 'application/json',
+            },
+            timeout: 15000,
+        }
+    );
+    return res.data;
+};
+
+/**
+ * Notify VoiceAgent when a dialer campaign/AI call completes, fails, or hangs up.
+ */
+const notifyDialerCallEnded = async ({ tenantDb, callSid, status, duration, campaignId }) => {
+    try {
+        const config = await getAgentSimulatorConfig(tenantDb);
+        if (!config || !callSid) return null;
+        const res = await axios.post(
+            `${config.baseUrl}/api/twilio/dialer-call-ended`,
+            { callSid, status, duration, campaignId },
+            {
+                headers: {
+                    'X-Api-Key': config.apiKey,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 8000,
+            }
+        );
+        return res.data;
+    } catch (err) {
+        console.warn('[AgentSimulatorService] notifyDialerCallEnded warning:', err.message);
+        return null;
+    }
+};
+
+/**
  * Retrieves the Agent Simulator settings for a specific tenant database.
  * @param {Object} tenantDb - Mongoose connection for the tenant
  * @returns {Promise<{baseUrl: string, apiKey: string, isEnabled: boolean}|null>}
@@ -161,5 +209,7 @@ module.exports = {
     getAgents,
     testConnection,
     buildSignedAiWebhookUrl,
-    requestAiSmsReply
+    requestAiSmsReply,
+    requestAiVoiceTurn,
+    notifyDialerCallEnded,
 };

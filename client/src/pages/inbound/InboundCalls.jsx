@@ -8,7 +8,9 @@ import { toast } from "react-toastify";
 function SourceBadge({ type }) {
   const cfg = {
     twilio:  { label: "Twilio",  color: "#e53e3e", bg: "rgba(229,62,62,0.12)" },
-    bulkvs:  { label: "BulkVS", color: "#3182ce", bg: "rgba(49,130,206,0.12)" },
+    bulkvs:  { label: "BulkVS",  color: "#3182ce", bg: "rgba(49,130,206,0.12)" },
+    plivo:   { label: "Plivo",   color: "#047857", bg: "rgba(16,185,129,0.12)" },
+    telnyx:  { label: "Telnyx",  color: "#7c3aed", bg: "rgba(124,58,237,0.12)" },
     unknown: { label: "Unknown", color: "#718096", bg: "rgba(113,128,150,0.12)" },
   };
   const { label, color, bg } = cfg[type] || cfg.unknown;
@@ -72,9 +74,17 @@ export default function InboundCalls() {
 
   const fetchTwilioNumbers = async () => {
     try {
-      const res = await apiClient.get("/api/twilio/purchased");
-      const nums = res.data.numbers || res.data || [];
-      setTwilioNumbers(Array.isArray(nums) ? nums : []);
+      const [twRes, plRes] = await Promise.all([
+        apiClient.get("/api/twilio/purchased").catch(() => ({ data: { numbers: [] } })),
+        apiClient.get("/api/plivo-numbers").catch(() => ({ data: { numbers: [] } })),
+      ]);
+      const tw = twRes.data.numbers || twRes.data || [];
+      const pl = plRes.data.numbers || [];
+      const combined = [
+        ...(Array.isArray(tw) ? tw : []),
+        ...(Array.isArray(pl) ? pl : []),
+      ];
+      setTwilioNumbers(combined);
     } catch { /* silent */ }
   };
 
@@ -139,7 +149,7 @@ export default function InboundCalls() {
         <PhoneIncoming className="me-2" size={24} />
         <div>
           <h3 className="mb-0">Inbound Call Handling</h3>
-          <small className="text-muted">Twilio &amp; BulkVS numbers — combined view</small>
+          <small className="text-muted">Twilio, Plivo &amp; BulkVS numbers — combined view</small>
         </div>
       </div>
 
@@ -149,12 +159,12 @@ export default function InboundCalls() {
           <div className="card shadow-sm h-100">
             <div className="card-header bg-white py-3">
               <h5 className="mb-0">Forwarding Configuration</h5>
-              <small className="text-muted">Configure where calls to your Twilio numbers ring.</small>
+              <small className="text-muted">Configure where calls to your Twilio or Plivo numbers ring.</small>
             </div>
             <div className="card-body">
               {loading && <div className="text-center py-4"><span className="spinner-border text-primary" /></div>}
               {!loading && twilioNumbers.length === 0 && (
-                <div className="alert alert-warning">No Twilio numbers found.</div>
+                <div className="alert alert-warning">No Twilio or Plivo numbers found.</div>
               )}
               {!loading && twilioNumbers.map((tNum) => (
                 <SettingItem
@@ -177,7 +187,7 @@ export default function InboundCalls() {
                 <div>
                   <h5 className="mb-0">All Inbound Call Logs</h5>
                   <small className="text-muted">
-                    Twilio + BulkVS — {totalLogs.toLocaleString()} total, newest first
+                    Twilio + Plivo + BulkVS — {totalLogs.toLocaleString()} total, newest first
                   </small>
                 </div>
                 <button className="btn btn-sm btn-outline-secondary" onClick={() => fetchLogs(1)}>
@@ -204,6 +214,7 @@ export default function InboundCalls() {
                   {[
                     { val: "all",    label: "All" },
                     { val: "twilio", label: "Twilio" },
+                    { val: "plivo",  label: "Plivo" },
                     { val: "bulkvs", label: "BulkVS" },
                   ].map(({ val, label }) => (
                     <button

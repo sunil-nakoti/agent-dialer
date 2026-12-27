@@ -3,6 +3,7 @@ import APISettings    from './APISettings';
 import BuyNumbers     from './BuyNumbers';
 import BulkvsNumbers  from './BulkvsNumbers';
 import TelnyxNumbers  from './TelnyxNumbers';
+import PlivoNumbers   from './PlivoNumbers';
 import AgentSimulatorSettings from '@/pages/AgentSimulatorSettings';
 import "@/css/setting.css";
 
@@ -14,6 +15,7 @@ export default function SettingsPage() {
     { id: 'Buy Numbers',       label: 'Twilio Numbers' },
     { id: 'BulkVS Numbers',    label: 'BulkVS Numbers' },
     { id: 'Telnyx Numbers',    label: 'Telnyx Numbers' },
+    { id: 'Plivo Numbers',     label: 'Plivo Numbers' },
     { id: 'Agent Simulator',   label: '🤖 Agent Simulator' },
   ];
 
@@ -51,6 +53,7 @@ export default function SettingsPage() {
       {activeTab === 'Buy Numbers'     && <BuyNumbers />}
       {activeTab === 'BulkVS Numbers'  && <BulkvsNumbers />}
       {activeTab === 'Telnyx Numbers'  && <TelnyxNumbers />}
+      {activeTab === 'Plivo Numbers'   && <PlivoNumbers />}
       {activeTab === 'Agent Simulator' && <AgentSimulatorSettings />}
     </div>
   );

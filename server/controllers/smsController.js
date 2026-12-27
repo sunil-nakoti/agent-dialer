@@ -15,6 +15,7 @@ const Twilio = require('twilio');
 const { getTenantDb } = require('../db/connectionManager');
 const { getModels }   = require('../models/tenantModels');
 const { getTwilioSettings } = require('../utils/twilioService');
+const { sendPlivoSms } = require('../utils/plivoService');
 const { decryptField } = require('../utils/encryptionUtil');
 const { extractLookupVariants, formatForDialing } = require('../utils/phoneNumberUtil');
 const agentSimService = require('../Services/agentSimulatorService');
@@ -27,7 +28,7 @@ const OPT_OUT_KEYWORDS = new Set(['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'E
 // Returns paginated SMS messages + ALL SMS-capable numbers (Twilio + BulkVS active)
 exports.getInbox = async (req, res) => {
   try {
-    const { SmsMessage, TwilioNumber, BulkvsNumber } = getModels(req.tenantDb);
+    const { SmsMessage, TwilioNumber, BulkvsNumber, PlivoNumber } = getModels(req.tenantDb);
 
     const page   = Math.max(1, parseInt(req.query.page  || '1', 10));
     const limit  = Math.min(100, parseInt(req.query.limit || '50', 10));
@@ -42,10 +43,11 @@ exports.getInbox = async (req, res) => {
     const searchLower = search ? String(search).trim().toLowerCase() : '';
     const digitsOnly = search ? String(search).replace(/\D/g, '') : '';
 
-    const [rawMessages, twilioNumbers, bulkvsNumbers] = await Promise.all([
+    const [rawMessages, twilioNumbers, bulkvsNumbers, plivoNumbers] = await Promise.all([
       SmsMessage.find(filter).sort({ createdAt: -1 }).limit(searchLower ? 500 : skip + limit).lean(),
       TwilioNumber.find({ 'capabilities.sms': true }, 'phoneNumber friendlyName').lean(),
       BulkvsNumber.find({ status: 'active' }, 'phoneNumber label friendlyName').lean(),
+      PlivoNumber.find({ status: 'active', smsEnabled: { $ne: false } }, 'phoneNumber friendlyName').lean(),
     ]);
 
     const { decryptField } = require('../utils/encryptionUtil');
@@ -69,7 +71,7 @@ exports.getInbox = async (req, res) => {
     const unreadMap = {};
     unreadCounts.forEach(r => { unreadMap[r._id] = r.count; });
 
-    // Combine Twilio + BulkVS numbers, tag the source
+    // Combine Twilio + BulkVS + Plivo numbers, tag the source
     const allNumbers = [
       ...twilioNumbers.map(n => ({
         phoneNumber:  n.phoneNumber,
@@ -81,6 +83,12 @@ exports.getInbox = async (req, res) => {
         phoneNumber:  n.phoneNumber,
         friendlyName: n.label || n.friendlyName || `BulkVS ${n.phoneNumber}`,
         source:       'bulkvs',
+        unread:       unreadMap[n.phoneNumber] || 0,
+      })),
+      ...plivoNumbers.map(n => ({
+        phoneNumber:  n.phoneNumber,
+        friendlyName: n.friendlyName || `Plivo ${n.phoneNumber}`,
+        source:       'plivo',
         unread:       unreadMap[n.phoneNumber] || 0,
       })),
     ];
@@ -110,7 +118,7 @@ exports.sendReply = async (req, res) => {
   }
 
   try {
-    const { SmsMessage, TwilioNumber, BulkvsNumber, DNCContact } = getModels(req.tenantDb);
+    const { SmsMessage, TwilioNumber, BulkvsNumber, PlivoNumber, DNCContact } = getModels(req.tenantDb);
 
     const normalizedTo = formatForDialing(to, 'auto', null) || String(to).trim();
 
@@ -120,30 +128,36 @@ exports.sendReply = async (req, res) => {
       return res.status(403).json({ message: `Recipient ${normalizedTo} is on the Do Not Contact (DNC) list.` });
     }
 
-    // Validate that 'from' belongs to this tenant (Twilio OR BulkVS)
-    const [ownedTwilio, ownedBulkvs] = await Promise.all([
+    // Validate that 'from' belongs to this tenant (Twilio OR BulkVS OR Plivo)
+    const [ownedTwilio, ownedBulkvs, ownedPlivo] = await Promise.all([
       TwilioNumber.findOne({ phoneNumber: from }).lean(),
       BulkvsNumber.findOne({ phoneNumber: from, status: 'active' }).lean(),
+      PlivoNumber.findOne({ phoneNumber: from, status: 'active' }).lean(),
     ]);
 
-    if (!ownedTwilio && !ownedBulkvs) {
+    if (!ownedTwilio && !ownedBulkvs && !ownedPlivo) {
       return res.status(400).json({ message: `Number ${from} is not in your account or is inactive.` });
     }
 
-    const settings = await getTwilioSettings(req.tenantDb);
-    if (!settings.accountSID || !settings.authToken) {
-      return res.status(400).json({ message: 'Twilio credentials not configured in your settings.' });
+    let sent;
+    if (ownedPlivo) {
+      sent = await sendPlivoSms(req.tenantDb, { from, to: normalizedTo, body });
+    } else {
+      const settings = await getTwilioSettings(req.tenantDb);
+      if (!settings.accountSID || !settings.authToken) {
+        return res.status(400).json({ message: 'Twilio credentials not configured in your settings.' });
+      }
+
+      const twilioClient = new Twilio(settings.accountSID, settings.authToken);
+
+      // Build message options — use BYOC trunk for BulkVS numbers
+      const msgOptions = { to: normalizedTo, from, body };
+      if (ownedBulkvs && settings.byocTrunkSid) {
+        msgOptions.byocTrunkSid = settings.byocTrunkSid;
+      }
+
+      sent = await twilioClient.messages.create(msgOptions);
     }
-
-    const twilioClient = new Twilio(settings.accountSID, settings.authToken);
-
-    // Build message options — use BYOC trunk for BulkVS numbers
-    const msgOptions = { to: normalizedTo, from, body };
-    if (ownedBulkvs && settings.byocTrunkSid) {
-      msgOptions.byocTrunkSid = settings.byocTrunkSid;
-    }
-
-    const sent = await twilioClient.messages.create(msgOptions);
 
     // Store outbound message in this tenant's DB (encrypted at rest by SmsMessage hooks)
     const saved = await SmsMessage.create({
@@ -199,11 +213,17 @@ exports.markThreadRead = async (req, res) => {
 // @route   POST /api/sms/webhook?tenantId=<adminId>
 // @access  Public (Twilio posts here)
 // Twilio posts: MessageSid, From, To, Body, NumSegments, SmsStatus
+// Plivo posts:  MessageUUID, From, To, Text, Units, Type
 exports.receiveSmsWebhook = async (req, res) => {
-  const { MessageSid, From, To, Body, NumSegments, SmsStatus } = req.body;
+  const MessageSid = req.body.MessageSid || req.body.MessageUUID || `sms_${Date.now()}`;
+  const From = req.body.From || '';
+  const To = req.body.To || '';
+  const Body = req.body.Body !== undefined ? req.body.Body : (req.body.Text || '');
+  const NumSegments = req.body.NumSegments || req.body.Units || '1';
+  const SmsStatus = req.body.SmsStatus || 'received';
   const tenantId = req.query.tenantId;
 
-  // Always respond with empty TwiML so Twilio knows we received it
+  // Always respond with empty XML so Twilio/Plivo knows we received it
   const respond = () => {
     res.type('text/xml');
     res.send('<Response></Response>');
@@ -216,7 +236,7 @@ exports.receiveSmsWebhook = async (req, res) => {
 
   try {
     const tenantDb   = getTenantDb(tenantId);
-    const { SmsMessage, Setting, TwilioNumber, BulkvsNumber, DNCContact } = getModels(tenantDb);
+    const { SmsMessage, Setting, TwilioNumber, BulkvsNumber, PlivoNumber, DNCContact } = getModels(tenantDb);
 
     // Upsert to avoid duplicates if Twilio retries
     await SmsMessage.updateOne(
@@ -274,15 +294,13 @@ exports.receiveSmsWebhook = async (req, res) => {
         });
 
         if (aiResult?.reply) {
-          const settings = await getTwilioSettings(tenantDb);
-          const ownedBulkvs = await BulkvsNumber.findOne({ phoneNumber: To, status: 'active' }).lean();
-          const ownedTwilio = await TwilioNumber.findOne({ phoneNumber: To }).lean();
-          if (settings?.accountSID && settings?.authToken && (ownedBulkvs || ownedTwilio)) {
-            const client = new Twilio(settings.accountSID, settings.authToken);
-            const msgOpts = { to: From, from: To, body: aiResult.reply };
-            if (ownedBulkvs && settings.byocTrunkSid) msgOpts.byocTrunkSid = settings.byocTrunkSid;
-            const sent = await client.messages.create(msgOpts);
-
+          const [ownedBulkvs, ownedTwilio, ownedPlivo] = await Promise.all([
+            BulkvsNumber.findOne({ phoneNumber: To, status: 'active' }).lean(),
+            TwilioNumber.findOne({ phoneNumber: To }).lean(),
+            PlivoNumber.findOne({ phoneNumber: To, status: 'active' }).lean(),
+          ]);
+          if (ownedPlivo) {
+            const sent = await sendPlivoSms(tenantDb, { from: To, to: From, body: aiResult.reply });
             await SmsMessage.create({
               messageSid: sent.sid,
               from: To,
@@ -293,7 +311,27 @@ exports.receiveSmsWebhook = async (req, res) => {
               isRead: true,
               aiGenerated: true,
             });
-            console.log(`[SMS AI Auto-Reply] Tenant=${tenantId} sent AI reply to ${From} (intent=${aiResult.intent})`);
+            console.log(`[SMS AI Auto-Reply][Plivo] Tenant=${tenantId} sent AI reply to ${From} (intent=${aiResult.intent})`);
+          } else if (ownedBulkvs || ownedTwilio) {
+            const settings = await getTwilioSettings(tenantDb);
+            if (settings?.accountSID && settings?.authToken) {
+              const client = new Twilio(settings.accountSID, settings.authToken);
+              const msgOpts = { to: From, from: To, body: aiResult.reply };
+              if (ownedBulkvs && settings.byocTrunkSid) msgOpts.byocTrunkSid = settings.byocTrunkSid;
+              const sent = await client.messages.create(msgOpts);
+
+              await SmsMessage.create({
+                messageSid: sent.sid,
+                from: To,
+                to: From,
+                body: aiResult.reply,
+                direction: 'outbound',
+                status: sent.status || 'sent',
+                isRead: true,
+                aiGenerated: true,
+              });
+              console.log(`[SMS AI Auto-Reply] Tenant=${tenantId} sent AI reply to ${From} (intent=${aiResult.intent})`);
+            }
           }
         }
       } catch (aiErr) {

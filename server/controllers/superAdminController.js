@@ -382,7 +382,13 @@ exports.updatePlan = async (req, res) => {
             return res.status(404).json({ message: 'Admin tenant not found.' });
         }
 
-        const planLimits = PLAN_LIMITS[planTier];
+        const planCfg = await PlanConfig.findOne({ tier: planTier }).lean();
+        const fallbackLimits = PLAN_LIMITS[planTier] || { maxAgents: 5, maxCampaigns: 3, allowedChannels: ['voice'] };
+        const planLimits = {
+            maxAgents: planCfg?.maxAgents ?? fallbackLimits.maxAgents,
+            maxCampaigns: planCfg?.maxCampaigns ?? fallbackLimits.maxCampaigns,
+            allowedChannels: planCfg?.allowedChannels?.length ? planCfg.allowedChannels : fallbackLimits.allowedChannels,
+        };
         user.planTier = planTier;
         user.limits = planLimits;
         await user.save();
@@ -606,6 +612,32 @@ exports.getPlans = async (req, res) => {
  * Update a plan's display config (price, tagline, features, limits).
  * Body: { label, price, tagline, featured, features, maxAgents, maxCampaigns, allowedChannels }
  */
+function syncPlanFeaturesWithLimits(rawFeatures, { maxAgents, maxCampaigns }) {
+    const list = Array.isArray(rawFeatures) ? rawFeatures.map(f => ({
+        text: String(f?.text || '').trim(),
+        included: f?.included !== false,
+        soon: Boolean(f?.soon),
+    })).filter(f => f.text) : [];
+
+    if (maxAgents !== undefined && Number.isFinite(Number(maxAgents))) {
+        const n = Number(maxAgents);
+        const labelText = n >= 999 ? 'Unlimited agents' : `${n} Agent seat${n === 1 ? '' : 's'}`;
+        const idx = list.findIndex(f => /\bagent\s*seats?\b|\bunlimited\s*agents?\b/i.test(f.text));
+        if (idx >= 0) list[idx] = { ...list[idx], text: labelText, included: true };
+        else list.unshift({ text: labelText, included: true, soon: false });
+    }
+
+    if (maxCampaigns !== undefined && Number.isFinite(Number(maxCampaigns))) {
+        const c = Number(maxCampaigns);
+        const campText = c >= 999 ? 'Unlimited campaigns' : `${c} Active campaign${c === 1 ? '' : 's'}`;
+        const idx = list.findIndex(f => /\bactive\s*campaigns?\b|\bunlimited\s*campaigns?\b/i.test(f.text));
+        if (idx >= 0) list[idx] = { ...list[idx], text: campText, included: true };
+        else list.splice(1, 0, { text: campText, included: true, soon: false });
+    }
+
+    return list;
+}
+
 exports.updatePlanConfig = async (req, res) => {
     try {
         const { tier } = req.params;
@@ -618,15 +650,21 @@ exports.updatePlanConfig = async (req, res) => {
             features, maxAgents, maxCampaigns, allowedChannels,
         } = req.body;
 
+        const existingPlan = await PlanConfig.findOne({ tier }).lean();
         const updates = {};
         if (label !== undefined) updates.label = label;
         if (price !== undefined) updates.price = Number(price);
         if (tagline !== undefined) updates.tagline = tagline;
-        if (featured !== undefined) updates.featured = featured;
-        if (features !== undefined) updates.features = features;
+        if (featured !== undefined) updates.featured = Boolean(featured);
         if (maxAgents !== undefined) updates.maxAgents = Number(maxAgents);
         if (maxCampaigns !== undefined) updates.maxCampaigns = Number(maxCampaigns);
         if (allowedChannels !== undefined) updates.allowedChannels = allowedChannels;
+
+        const baseFeatures = features !== undefined ? features : (existingPlan?.features || []);
+        updates.features = syncPlanFeaturesWithLimits(baseFeatures, {
+            maxAgents: updates.maxAgents,
+            maxCampaigns: updates.maxCampaigns,
+        });
 
         const plan = await PlanConfig.findOneAndUpdate(
             { tier },
@@ -635,12 +673,13 @@ exports.updatePlanConfig = async (req, res) => {
         );
 
         // Also update PLAN_LIMITS in-memory + any active tenants on this tier
-        if (maxAgents || maxCampaigns || allowedChannels) {
+        if (maxAgents !== undefined || maxCampaigns !== undefined || allowedChannels !== undefined) {
             const newLimits = {
-                maxAgents: updates.maxAgents || PLAN_LIMITS[tier].maxAgents,
-                maxCampaigns: updates.maxCampaigns || PLAN_LIMITS[tier].maxCampaigns,
-                allowedChannels: updates.allowedChannels || PLAN_LIMITS[tier].allowedChannels,
+                maxAgents: updates.maxAgents ?? PLAN_LIMITS[tier].maxAgents,
+                maxCampaigns: updates.maxCampaigns ?? PLAN_LIMITS[tier].maxCampaigns,
+                allowedChannels: updates.allowedChannels ?? PLAN_LIMITS[tier].allowedChannels,
             };
+            if (PLAN_LIMITS[tier]) Object.assign(PLAN_LIMITS[tier], newLimits);
             // Update all tenants on this tier with new limits
             await User.updateMany(
                 { role: 'admin', planTier: tier },

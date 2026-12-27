@@ -1,10 +1,11 @@
 // server/controllers/settingController.js
 //
 // Per-tenant voice provider settings.
-// Supports: Twilio (accountSID + authToken + BYOC) and Telnyx (API key + connection ID).
+// Supports: Twilio (accountSID + authToken + BYOC), Telnyx (API key + connection ID), and Plivo (Auth ID + Auth Token).
 'use strict';
 
 const { getModels } = require('../models/tenantModels');
+const { verifyPlivoCredentials } = require('../utils/plivoService');
 
 // ─── getSettings ──────────────────────────────────────────────────────────────
 exports.getSettings = async (req, res) => {
@@ -18,6 +19,7 @@ exports.getSettings = async (req, res) => {
         provider: 'twilio',
         accountSID: '', authToken: '', byocTrunkSid: null,
         telnyxApiKey: '', telnyxConnectionId: '',
+        plivoAuthId: '', plivoAuthToken: '', plivoAppId: '',
       });
     }
 
@@ -31,6 +33,10 @@ exports.getSettings = async (req, res) => {
       // Telnyx
       telnyxApiKey:       settings.telnyxApiKey       || '',
       telnyxConnectionId: settings.telnyxConnectionId || '',
+      // Plivo
+      plivoAuthId:        settings.plivoAuthId        || '',
+      plivoAuthToken:     settings.plivoAuthToken     || '',
+      plivoAppId:         settings.plivoAppId         || '',
     });
   } catch (error) {
     console.error('[Settings] getSettings error:', error.message);
@@ -46,24 +52,38 @@ exports.saveSettings = async (req, res) => {
     accountSID, authToken, byocTrunkSid,
     // Telnyx fields
     telnyxApiKey, telnyxConnectionId,
+    // Plivo fields
+    plivoAuthId, plivoAuthToken, plivoAppId,
   } = req.body;
 
-  const isTelnyx = provider === 'telnyx';
+  const normalizedProvider = ['twilio', 'telnyx', 'plivo'].includes(String(provider).toLowerCase())
+    ? String(provider).toLowerCase()
+    : 'twilio';
+  const isTelnyx = normalizedProvider === 'telnyx';
+  const isPlivo  = normalizedProvider === 'plivo';
+  const isTwilio = normalizedProvider === 'twilio';
 
   // Validate provider-specific required fields
-  if (!isTelnyx) {
+  if (isTwilio) {
     if (!accountSID || accountSID.trim().length < 30) {
       return res.status(400).json({ message: 'Twilio Account SID is required (min 30 chars).' });
     }
     if (!authToken || !authToken.trim()) {
       return res.status(400).json({ message: 'Twilio Auth Token is required.' });
     }
-  } else {
+  } else if (isTelnyx) {
     if (!telnyxApiKey || !telnyxApiKey.trim()) {
       return res.status(400).json({ message: 'Telnyx API Key is required.' });
     }
     if (!telnyxConnectionId || !telnyxConnectionId.trim()) {
       return res.status(400).json({ message: 'Telnyx Connection ID is required.' });
+    }
+  } else if (isPlivo) {
+    if (!plivoAuthId || !plivoAuthId.trim()) {
+      return res.status(400).json({ message: 'Plivo Auth ID is required.' });
+    }
+    if (!plivoAuthToken || !plivoAuthToken.trim()) {
+      return res.status(400).json({ message: 'Plivo Auth Token is required.' });
     }
   }
 
@@ -72,10 +92,14 @@ exports.saveSettings = async (req, res) => {
     let settings = await Setting.findOne({});
 
     const updates = {
-      provider: isTelnyx ? 'telnyx' : 'twilio',
+      provider: normalizedProvider,
       ...(isTelnyx ? {
         telnyxApiKey:       telnyxApiKey.trim(),
         telnyxConnectionId: telnyxConnectionId.trim(),
+      } : isPlivo ? {
+        plivoAuthId:    plivoAuthId.trim(),
+        plivoAuthToken: plivoAuthToken.trim(),
+        plivoAppId:     plivoAppId?.trim() || null,
       } : {
         accountSID:   accountSID.trim(),
         authToken:    authToken.trim(),
@@ -85,7 +109,7 @@ exports.saveSettings = async (req, res) => {
 
     if (settings) {
       // [Hydrogen 4] Clear cached WebRTC API Key/TwiML App if Twilio Account SID changed
-      if (!isTelnyx && settings.accountSID !== updates.accountSID) {
+      if (isTwilio && settings.accountSID !== updates.accountSID) {
         updates.twilioApiKeySid = null;
         updates.twilioApiKeySecret = null;
         updates.twilioTwimlAppSid = null;
@@ -93,10 +117,10 @@ exports.saveSettings = async (req, res) => {
       Object.assign(settings, updates);
       await settings.save();
     } else {
-      // When creating, Twilio fields are required by the schema — supply placeholders for Telnyx-only setups
+      // When creating, Twilio fields are required by the schema — supply placeholders for Telnyx/Plivo-only setups
       settings = await Setting.create({
-        accountSID:   isTelnyx ? 'placeholder_not_used_00000000000' : accountSID.trim(),
-        authToken:    isTelnyx ? 'placeholder_not_used'             : authToken.trim(),
+        accountSID:   isTwilio ? accountSID.trim() : 'placeholder_not_used_00000000000',
+        authToken:    isTwilio ? authToken.trim()  : 'placeholder_not_used',
         ...updates,
       });
     }
@@ -114,7 +138,25 @@ exports.saveSettings = async (req, res) => {
 // ─── verifyCredentials ────────────────────────────────────────────────────────
 // @route   POST /api/settings/verify
 exports.verifyCredentials = async (req, res) => {
-  const { provider = 'twilio', accountSID, authToken, telnyxApiKey } = req.body;
+  const { provider = 'twilio', accountSID, authToken, telnyxApiKey, plivoAuthId, plivoAuthToken } = req.body;
+
+  if (provider === 'plivo') {
+    if (!plivoAuthId || !plivoAuthToken) {
+      return res.status(400).json({ success: false, message: 'Plivo Auth ID and Auth Token are required.' });
+    }
+    try {
+      const acct = await verifyPlivoCredentials(plivoAuthId, plivoAuthToken);
+      return res.status(200).json({
+        success: true,
+        message: `Plivo credentials verified!${acct?.name ? ` (${acct.name})` : ''}`,
+      });
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: error.response?.data?.error || error.message || 'Plivo verification failed.',
+      });
+    }
+  }
 
   if (provider === 'telnyx') {
     if (!telnyxApiKey) return res.status(400).json({ success: false, message: 'Telnyx API Key is required.' });
