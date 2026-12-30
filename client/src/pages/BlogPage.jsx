@@ -2,6 +2,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
+import {
+  normalizeCanonicalRoot,
+  removeStaticSeoTags,
+  injectGa4Runtime,
+  syncVerificationMetaRuntime,
+} from '../utils/seoRuntime';
 import './LandingPage.css';
 
 const API = import.meta.env.VITE_BACKEND_URL || '';
@@ -124,8 +130,8 @@ function PublicNavbar() {
   return (
     <nav className="lp-nav" aria-label="Main navigation">
       <div className="lp-nav-inner">
-        <Link to="/home" className="lp-nav-brand" aria-label="NovaDial home">
-          BYOC <span className="brand-dot">Dialer</span>
+        <Link to="/" className="lp-nav-brand" aria-label="NovaDial home">
+          Nova<span className="brand-dot">Dial</span>
         </Link>
         <ul className="lp-nav-links">
           <li><Link to="/home#services">Services</Link></li>
@@ -148,7 +154,7 @@ function PublicFooter() {
       <div className="lp-footer-inner">
         <div className="lp-footer-top">
           <div className="lp-footer-brand">
-            <div className="logo">BYOC <span className="dot">Dialer</span></div>
+            <div className="logo">Nova<span className="dot">Dial</span></div>
             <p>
               Cloud-based auto dialer with bulk SMS, voicemail drop, AI voice agents, and follow-up scheduling. Supports Twilio, BulkVS, Telnyx, and Plivo.
             </p>
@@ -156,7 +162,7 @@ function PublicFooter() {
           <nav className="lp-footer-col" aria-label="Product links">
             <h4>Product</h4>
             <ul>
-              <li><Link to="/home">Home</Link></li>
+              <li><Link to="/">Home</Link></li>
               <li><Link to="/blog">Blog</Link></li>
               <li><Link to="/home#pricing">Pricing</Link></li>
               <li><Link to="/auth-login">Log In</Link></li>
@@ -178,7 +184,7 @@ function PublicFooter() {
           </nav>
         </div>
         <div className="lp-footer-bottom">
-          <span>© {new Date().getFullYear()} BYOC Dialer. All rights reserved.</span>
+          <span>© {new Date().getFullYear()} NovaDial. All rights reserved.</span>
           <span>Powered by Twilio · BulkVS · Telnyx · Plivo</span>
         </div>
       </div>
@@ -188,6 +194,24 @@ function PublicFooter() {
 
 const BlogPage = () => {
   const { slug } = useParams();
+  const [seo, setSeo] = useState(null);
+
+  useEffect(() => {
+    removeStaticSeoTags();
+    fetch(`${API}/api/public/seo`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        const s = d?.settings;
+        if (s) {
+          setSeo(s);
+          injectGa4Runtime(s.googleAnalyticsId);
+          syncVerificationMetaRuntime(s.googleSearchConsole);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const canonicalRoot = normalizeCanonicalRoot(seo?.canonicalUrl, APP_URL).replace(/\/+$/, '');
 
   // Single article state
   const [post, setPost] = useState(null);
@@ -291,13 +315,14 @@ const BlogPage = () => {
     return (
       <>
         <Helmet>
-          <title>{post ? `${post.metaTitle || post.title} — Blog` : 'Article — Blog'}</title>
+          <title>{post ? `${post.metaTitle || post.title} — NovaDial Blog` : 'Article — NovaDial Blog'}</title>
           {post && <meta name="description" content={post.metaDescription || post.excerpt || post.title} />}
           {post?.metaKeywords && <meta name="keywords" content={post.metaKeywords} />}
-          {post && <link rel="canonical" href={`https://${APP_URL}/blog/${post.slug}`} />}
+          {post && <link rel="canonical" href={`${canonicalRoot}/blog/${post.slug}`} />}
           {post && <meta property="og:type" content="article" />}
           {post && <meta property="og:title" content={post.metaTitle || post.title} />}
           {post && <meta property="og:description" content={post.metaDescription || post.excerpt || ''} />}
+          {post && <meta property="og:url" content={`${canonicalRoot}/blog/${post.slug}`} />}
           {shareImg && <meta property="og:image" content={shareImg} />}
           {articleSchema && <script type="application/ld+json">{JSON.stringify(articleSchema)}</script>}
         </Helmet>
@@ -426,9 +451,13 @@ const BlogPage = () => {
   return (
     <>
       <Helmet>
-        <title>Blog — Tips, Product Updates &amp; Dialer Insights</title>
-        <meta name="description" content="Explore outbound calling tips, AI voice agent strategies, SMS compliance guides, and product updates." />
-        <link rel="canonical" href={`https://${APP_URL}/blog`} />
+        <title>NovaDial Blog — Tips, Product Updates &amp; Dialer Insights</title>
+        <meta name="description" content="Explore outbound calling tips, AI voice agent strategies, SMS compliance guides, and NovaDial product updates." />
+        <link rel="canonical" href={`${canonicalRoot}/blog`} />
+        <meta property="og:type" content="website" />
+        <meta property="og:title" content="NovaDial Blog — Tips, Product Updates &amp; Dialer Insights" />
+        <meta property="og:description" content="Explore outbound calling tips, AI voice agent strategies, SMS compliance guides, and NovaDial product updates." />
+        <meta property="og:url" content={`${canonicalRoot}/blog`} />
       </Helmet>
 
       <PublicNavbar />

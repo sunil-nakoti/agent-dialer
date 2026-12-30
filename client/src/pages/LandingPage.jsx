@@ -1,9 +1,14 @@
 // client/src/pages/LandingPage.jsx
-// BYOC Dialer — Professional SaaS Landing Page
-// Style: xsquaretec.com — white/navy/orange, Poppins, corporate
+// NovaDial — Professional SaaS Landing Page
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
+import {
+  normalizeCanonicalRoot,
+  removeStaticSeoTags,
+  injectGa4Runtime,
+  syncVerificationMetaRuntime,
+} from '../utils/seoRuntime';
 import './LandingPage.css';
 
 // [Hydrogen 4] Default to relative API path & current domain / novadial.nksny.com (removed old byocdialer.nksny.com fallback)
@@ -38,7 +43,7 @@ const FALLBACK_PLANS = [
       { text: '25 Agent seats',             included: true  },
       { text: '15 Active campaigns',        included: true  },
       { text: 'Auto & manual dialing',      included: true  },
-      { text: 'All 3 providers (incl. Telnyx)', included: true },
+      { text: 'All 4 carriers (incl. Telnyx & Plivo)', included: true },
       { text: 'Follow-up scheduler',        included: true  },
       { text: 'Bulk SMS campaigns',         included: true  },
       { text: 'Voicemail drop',             included: true  },
@@ -250,7 +255,7 @@ function EnquiryForm() {
   const TRUST_ITEMS = [
     { icon: '⚡', title: 'Live in 30 Minutes',    desc: 'Guided setup with auto-webhook configuration. No DevOps needed.' },
     { icon: '🔒', title: 'Enterprise Security',    desc: 'Isolated databases per tenant, JWT auth, encrypted credentials.' },
-    { icon: '🔌', title: 'Bring Your Own Carrier', desc: 'Twilio, BulkVS, or Telnyx — your choice, your cost control.' },
+    { icon: '🔌', title: 'Bring Your Own Carrier', desc: 'Twilio, BulkVS, Telnyx, or Plivo — your choice, your cost control.' },
     { icon: '📊', title: 'Full Compliance',         desc: 'Built-in DNC scrubbing and TCPA tools across every campaign.' },
     { icon: '💬', title: 'Bulk SMS Ready',          desc: 'Send thousands of SMS messages directly from the platform.' },
     { icon: '🎙️', title: 'Voicemail Drop',          desc: 'Pre-recorded messages dropped the instant an answering machine picks up.' },
@@ -408,11 +413,24 @@ function BlogSection() {
 
 const LandingPage = () => {
   const [plans, setPlans] = useState(FALLBACK_PLANS);
+  const [seo, setSeo] = useState(null);
 
   useEffect(() => {
+    removeStaticSeoTags();
     fetch(`${API}/api/plans`)
       .then(r => r.json())
       .then(data => { if (data.plans?.length === 3) setPlans(data.plans); })
+      .catch(() => {});
+    fetch(`${API}/api/public/seo`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        const s = data?.settings;
+        if (s) {
+          setSeo(s);
+          injectGa4Runtime(s.googleAnalyticsId);
+          syncVerificationMetaRuntime(s.googleSearchConsole);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -425,35 +443,43 @@ const LandingPage = () => {
     }
   }, []);
 
+  const canonicalUrl = normalizeCanonicalRoot(seo?.canonicalUrl, APP_URL);
+  const metaTitle = seo?.siteTitle || 'NovaDial — AI Cloud Dialer & Outbound Voice Platform';
+  const metaDesc = seo?.siteDescription || 'NovaDial: cloud auto dialer with manual calling, bulk SMS, voicemail drop, follow-up scheduling, inbound routing, and Twilio, BulkVS, Telnyx & Plivo support.';
+  const metaKeywords = seo?.siteKeywords || 'NovaDial, auto dialer, BYOC dialer, bulk SMS, voicemail drop, cloud dialer, Twilio, BulkVS, Telnyx, Plivo, follow-up scheduler, outbound calling';
+  const ogImage = seo?.ogImage || '';
+
   const jsonLd = {
     '@context': 'https://schema.org',
     '@type': 'SoftwareApplication',
-    name: 'BYOC Dialer',
+    name: 'NovaDial',
+    url: canonicalUrl,
     applicationCategory: 'BusinessApplication',
-    description: 'Cloud-based auto dialer with manual dialing, bulk SMS, voicemail drop, follow-up scheduling, and multi-provider support (Twilio, BulkVS, Telnyx, Plivo).',
+    description: metaDesc,
     offers: plans.map(p => ({ '@type': 'Offer', name: p.label, price: p.price, priceCurrency: 'USD' })),
   };
 
   return (
     <>
       <Helmet>
-        <title>BYOC Dialer — Auto Dialer, Bulk SMS & Voicemail Drop Platform</title>
-        <meta name="description" content="BYOC Dialer: cloud-based auto dialer with manual calling, bulk SMS, voicemail drop, follow-up scheduling, inbound routing, and support for Twilio, BulkVS, Telnyx & Plivo. DNC compliant." />
-        <meta name="keywords" content="auto dialer, BYOC dialer, bulk SMS, voicemail drop, cloud dialer, Twilio, BulkVS, Telnyx, Plivo, follow-up scheduler, outbound calling, sales dialer, contact center" />
+        <title>{metaTitle}</title>
+        <meta name="description" content={metaDesc} />
+        <meta name="keywords" content={metaKeywords} />
         <meta name="robots" content="index, follow" />
-        <link rel="canonical" href={`https://${APP_URL}/home`} />
+        <link rel="canonical" href={canonicalUrl} />
         <meta property="og:type" content="website" />
-        <meta property="og:title" content="BYOC Dialer — Auto Dialer, Bulk SMS & Voicemail Drop" />
-        <meta property="og:description" content="Cloud auto dialer with Twilio, BulkVS, Telnyx and Plivo. Bulk SMS, voicemail drop, follow-up scheduler, inbound routing." />
-        <meta property="og:url" content={`https://${APP_URL}/home`} />
+        <meta property="og:title" content={metaTitle} />
+        <meta property="og:description" content={metaDesc} />
+        <meta property="og:url" content={canonicalUrl} />
+        {ogImage && <meta property="og:image" content={ogImage} />}
         <script type="application/ld+json">{JSON.stringify(jsonLd)}</script>
       </Helmet>
 
       {/* ── Navbar ── */}
       <nav className="lp-nav" aria-label="Main navigation">
         <div className="lp-nav-inner">
-          <a href="#hero" className="lp-nav-brand" onClick={scrollTo('hero')} aria-label="BYOC Dialer home">
-            BYOC <span className="brand-dot">Dialer</span>
+          <a href="#hero" className="lp-nav-brand" onClick={scrollTo('hero')} aria-label="NovaDial home">
+            Nova<span className="brand-dot">Dial</span>
           </a>
           <ul className="lp-nav-links">
             <li><a href="#services" onClick={scrollTo('services')}>Services</a></li>
@@ -480,7 +506,7 @@ const LandingPage = () => {
             </div>
             <h1 id="hero-title" className="lp-hero-title">
               The Complete<br />
-              <span className="hl">BYOC Dialer</span> for<br />
+              <span className="hl">NovaDial</span> for<br />
               Sales Teams
             </h1>
             <p className="lp-hero-sub">
@@ -515,7 +541,7 @@ const LandingPage = () => {
           <div className="lp-hero-card" aria-hidden="true">
             <div className="lp-hero-card-head">
               <div className="dot red" /><div className="dot yellow" /><div className="dot green" />
-              <span>BYOC Dialer Platform</span>
+              <span>NovaDial Platform</span>
             </div>
             <div className="lp-hero-items">
               {[
@@ -644,7 +670,7 @@ const LandingPage = () => {
             <div className="lp-section-eyebrow">Pricing</div>
             <h2 id="pricing-title" className="lp-section-title">Simple, transparent pricing</h2>
             <p className="lp-section-sub">
-              Pay monthly, cancel anytime. Every plan includes instant tenant provisioning, isolated database, and all three telephony providers.
+              Pay monthly, cancel anytime. Every plan includes instant tenant provisioning, isolated database, and all four telephony providers (Twilio, BulkVS, Telnyx, and Plivo).
             </p>
           </div>
           <div className="lp-pricing-grid">
@@ -667,7 +693,7 @@ const LandingPage = () => {
         <div className="lp-footer-inner">
           <div className="lp-footer-top">
             <div className="lp-footer-brand">
-              <div className="logo">BYOC <span className="dot">Dialer</span></div>
+              <div className="logo">Nova<span className="dot">Dial</span></div>
               <p>
                 Cloud-based auto dialer with bulk SMS, voicemail drop, and follow-up scheduling. Supports Twilio, BulkVS, Telnyx, and Plivo. Built for high-velocity sales teams.
               </p>
@@ -699,7 +725,7 @@ const LandingPage = () => {
             </nav>
           </div>
           <div className="lp-footer-bottom">
-            <span>© {new Date().getFullYear()} BYOC Dialer. All rights reserved.</span>
+            <span>© {new Date().getFullYear()} NovaDial. All rights reserved.</span>
             <span>Powered by Twilio · BulkVS · Telnyx · Plivo</span>
           </div>
         </div>

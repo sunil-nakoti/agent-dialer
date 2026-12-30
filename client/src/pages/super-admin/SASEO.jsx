@@ -34,16 +34,16 @@ const SASEO = ({ showAlert }) => {
         const d = await r.json();
         if (r.ok && d.settings) {
           setForm({
-            siteTitle:            d.settings.siteTitle            || '',
-            siteDescription:      d.settings.siteDescription      || '',
-            siteKeywords:         d.settings.siteKeywords         || '',
-            canonicalUrl:         d.settings.canonicalUrl         || '',
-            ogImage:              d.settings.ogImage              || '',
-            googleAnalyticsId:    d.settings.googleAnalyticsId    || '',
-            googleSearchConsole:  d.settings.googleSearchConsole  || '',
-            twitterHandle:        d.settings.twitterHandle        || '',
-            linkedinUrl:          d.settings.linkedinUrl          || '',
-            robotsTxt:            d.settings.robotsTxt            || 'User-agent: *\nAllow: /\n\nSitemap: /sitemap.xml',
+            siteTitle: d.settings.siteTitle || '',
+            siteDescription: d.settings.siteDescription || '',
+            siteKeywords: d.settings.siteKeywords || '',
+            canonicalUrl: d.settings.canonicalUrl || '',
+            ogImage: d.settings.ogImage || '',
+            googleAnalyticsId: d.settings.googleAnalyticsId || '',
+            googleSearchConsole: d.settings.googleSearchConsole || '',
+            twitterHandle: d.settings.twitterHandle || '',
+            linkedinUrl: d.settings.linkedinUrl || '',
+            robotsTxt: d.settings.robotsTxt || 'User-agent: *\nAllow: /\n\nSitemap: /sitemap.xml',
           });
         }
       } catch {
@@ -68,7 +68,10 @@ const SASEO = ({ showAlert }) => {
       });
       const d = await r.json();
       if (r.ok) {
-        showAlert('success', '✅ SEO settings saved successfully.');
+        if (d.settings) {
+          setForm(prev => ({ ...prev, ...d.settings }));
+        }
+        showAlert('success', d.message || '✅ SEO settings saved successfully.');
       } else {
         showAlert('error', d.message || 'Save failed.');
       }
@@ -94,7 +97,7 @@ const SASEO = ({ showAlert }) => {
           <span className="sa-section-title">🔍 SEO Settings</span>
         </div>
         <p style={{ color: 'var(--sa-muted)', fontSize: 13, marginBottom: 24 }}>
-          Global SEO configuration for the BYOC Dialer landing page and public content.
+          Global SEO configuration for the NovaDial landing page and public blog. Saving injects your meta tags, verification token, and Google Analytics (GA4) snippet into the live site HTML automatically.
         </p>
 
         <form onSubmit={handleSave}>
@@ -159,7 +162,7 @@ const SASEO = ({ showAlert }) => {
           </div>
           <div className="sa-form-grid" style={{ marginBottom: 24 }}>
             <div className="sa-form-group">
-              <label>Google Analytics ID <span style={{ fontWeight: 400, color: 'var(--sa-muted)', fontSize: 11 }}>(GA4: G-XXXXXX)</span></label>
+              <label>Google Analytics ID <span style={{ fontWeight: 400, color: 'var(--sa-muted)', fontSize: 11 }}>(GA4: G-XXXXXXXXXX)</span></label>
               <input
                 type="text"
                 placeholder="G-XXXXXXXXXX"
@@ -168,10 +171,10 @@ const SASEO = ({ showAlert }) => {
               />
             </div>
             <div className="sa-form-group">
-              <label>Google Search Console <span style={{ fontWeight: 400, color: 'var(--sa-muted)', fontSize: 11 }}>(meta tag content value)</span></label>
+              <label>Google Search Console <span style={{ fontWeight: 400, color: 'var(--sa-muted)', fontSize: 11 }}>(token or full &lt;meta&gt; tag)</span></label>
               <input
                 type="text"
-                placeholder="abc123def456…"
+                placeholder="xdAvsNzEhTLnIIBSo0ibBoAY69h9XNQlweODbrTH3Ew"
                 value={form.googleSearchConsole}
                 onChange={e => setField('googleSearchConsole', e.target.value)}
               />

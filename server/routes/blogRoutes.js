@@ -13,7 +13,7 @@ const {
   getPostBySlug,
   getPublicPosts,
 } = require('../controllers/blogController');
-const { getSeoSettings, updateSeoSettings, getRobotsTxt } = require('../controllers/seoController');
+const { getSeoSettings, getPublicSeoSettings, updateSeoSettings, getRobotsTxt } = require('../controllers/seoController');
 
 // ── Superadmin middleware shorthand ───────────────────────────────────────────
 const adminOnly = [protect, authorizeRoles('superadmin')];
@@ -28,9 +28,10 @@ router.get('/blog', ...adminOnly, listPosts);
 router.get('/seo', ...adminOnly, getSeoSettings);
 router.put('/seo', ...adminOnly, updateSeoSettings);
 
-// ── Public blog routes ────────────────────────────────────────────────────────
+// ── Public blog & SEO routes ──────────────────────────────────────────────────
 router.get('/public/blog', getPublicPosts);
 router.get('/public/blog/:slug', getPostBySlug);
+router.get('/public/seo', getPublicSeoSettings);
 
 // ── Public robots.txt ─────────────────────────────────────────────────────────
 router.get('/robots.txt', getRobotsTxt);

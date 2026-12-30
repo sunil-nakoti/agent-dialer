@@ -130,7 +130,9 @@ app.use('/api/enquiry', enquiryRoutes);
 app.use('/api/plans', publicRoutes);
 // Blog and SEO routes (protected admin + public endpoints in one router)
 const blogRoutes = require('./routes/blogRoutes');
+const { getRobotsTxt, syncSeoToHtmlFiles } = require('./controllers/seoController');
 app.use('/api', blogRoutes);
+app.get('/robots.txt', getRobotsTxt);
 
 
 // ── Reconcile stale dialing logs every 2 minutes ─────────────────────────────
@@ -280,6 +282,18 @@ app.listen(PORT, async () => {
   // Seed default plan configs (idempotent — only inserts if not present)
   const { seedPlanConfigs } = require('./models/PlanConfig');
   await seedPlanConfigs();
+
+  // Re-inject saved SEO tags (Google Search Console / GA4 / Meta) into built HTML on every boot
+  try {
+    const SeoSettings = require('./models/SeoSettings');
+    const savedSeo = await SeoSettings.findOne().lean();
+    if (savedSeo) {
+      const synced = syncSeoToHtmlFiles(savedSeo);
+      if (synced.length) console.log(`✅ SEO tags synced to HTML: ${synced.join(', ')}`);
+    }
+  } catch (seoErr) {
+    console.warn('[SEO] Startup HTML sync warning:', seoErr.message);
+  }
 
   try {
     const { startActiveCampaignWorkersOnBoot } = require('./controllers/dialerController');
