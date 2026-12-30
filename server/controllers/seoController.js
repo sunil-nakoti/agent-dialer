@@ -56,6 +56,21 @@ function normalizeCanonicalUrl(raw) {
   }
 }
 
+function resolveAbsoluteOgImage(rawOgImage, canonicalUrl) {
+  const val = String(rawOgImage || '').trim();
+  if (!val) return '';
+  if (/^https?:\/\//i.test(val)) return val;
+  if (/^\/(?!\/).+/.test(val)) {
+    try {
+      const origin = new URL(normalizeCanonicalUrl(canonicalUrl)).origin;
+      return `${origin}${val}`;
+    } catch {
+      return val;
+    }
+  }
+  return '';
+}
+
 /**
  * Render clean single-source head markup (initial HTML + Google Search Console + GA4).
  */
@@ -64,7 +79,7 @@ function buildSeoHeadMarkup(settings = {}) {
   const description = String(settings.siteDescription || '').trim() || DEFAULT_SEO.siteDescription;
   const keywords    = String(settings.siteKeywords || '').trim() || DEFAULT_SEO.siteKeywords;
   const canonical   = normalizeCanonicalUrl(settings.canonicalUrl);
-  const ogImage     = String(settings.ogImage || '').trim();
+  const ogImage     = resolveAbsoluteOgImage(settings.ogImage, canonical);
   const gscToken    = extractGoogleVerificationToken(settings.googleSearchConsole);
   const gaId        = normalizeGaId(settings.googleAnalyticsId);
   const twitter     = String(settings.twitterHandle || '').trim();
@@ -81,12 +96,13 @@ function buildSeoHeadMarkup(settings = {}) {
     `    <meta property="og:url" content="${escapeHtmlAttr(canonical)}" data-static-seo="true" />`,
   ];
 
-  if (ogImage && /^https?:\/\//i.test(ogImage)) {
+  if (ogImage) {
     lines.push(`    <meta property="og:image" content="${escapeHtmlAttr(ogImage)}" data-static-seo="true" />`);
   }
-  if (twitter) {
+  if (twitter || ogImage) {
     lines.push(`    <meta name="twitter:card" content="summary_large_image" data-static-seo="true" />`);
-    lines.push(`    <meta name="twitter:site" content="${escapeHtmlAttr(twitter)}" data-static-seo="true" />`);
+    if (twitter) lines.push(`    <meta name="twitter:site" content="${escapeHtmlAttr(twitter)}" data-static-seo="true" />`);
+    if (ogImage) lines.push(`    <meta name="twitter:image" content="${escapeHtmlAttr(ogImage)}" data-static-seo="true" />`);
   }
   if (gscToken) {
     lines.push(`    <meta name="google-site-verification" content="${escapeHtmlAttr(gscToken)}" />`);
@@ -183,13 +199,14 @@ const getSeoSettings = async (req, res) => {
 const getPublicSeoSettings = async (req, res) => {
   try {
     const settings = await SeoSettings.findOne().lean();
+    const canonicalUrl = normalizeCanonicalUrl(settings?.canonicalUrl);
     res.json({
       settings: {
         siteTitle:           settings?.siteTitle || DEFAULT_SEO.siteTitle,
         siteDescription:     settings?.siteDescription || DEFAULT_SEO.siteDescription,
         siteKeywords:        settings?.siteKeywords || DEFAULT_SEO.siteKeywords,
-        canonicalUrl:        normalizeCanonicalUrl(settings?.canonicalUrl),
-        ogImage:             settings?.ogImage || '',
+        canonicalUrl,
+        ogImage:             resolveAbsoluteOgImage(settings?.ogImage, canonicalUrl),
         googleAnalyticsId:   normalizeGaId(settings?.googleAnalyticsId),
         googleSearchConsole: extractGoogleVerificationToken(settings?.googleSearchConsole),
         twitterHandle:       settings?.twitterHandle || '',

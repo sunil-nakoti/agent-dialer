@@ -1,5 +1,6 @@
 // client/src/pages/super-admin/SASEO.jsx
 import React, { useState, useEffect } from 'react';
+import ImageUploadField, { isValidImageUrl, uploadSuperAdminImage } from './ImageUploadField';
 
 // [Hydrogen 4] Original: const API = import.meta.env.VITE_BACKEND_URL || 'https://byocdialer.nksny.com';
 const API = import.meta.env.VITE_BACKEND_URL || '';
@@ -25,6 +26,7 @@ const SASEO = ({ showAlert }) => {
   const [form, setForm] = useState(EMPTY);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [uploadingOg, setUploadingOg] = useState(false);
 
   // ── Fetch current settings ────────────────────────────────────────────────
   useEffect(() => {
@@ -56,9 +58,26 @@ const SASEO = ({ showAlert }) => {
 
   const setField = (field, value) => setForm(f => ({ ...f, [field]: value }));
 
+  const handleOgImageUpload = async (file) => {
+    setUploadingOg(true);
+    try {
+      const imageUrl = await uploadSuperAdminImage(file);
+      setField('ogImage', imageUrl);
+      showAlert('success', '✅ OG Image uploaded! Click Save SEO Settings to apply it.');
+    } catch (err) {
+      showAlert('error', err.message || 'OG Image upload failed.');
+    } finally {
+      setUploadingOg(false);
+    }
+  };
+
   // ── Save ──────────────────────────────────────────────────────────────────
   const handleSave = async (e) => {
     e.preventDefault();
+    if (!isValidImageUrl(form.ogImage)) {
+      showAlert('error', 'Default OG Image must be a valid https:// URL or uploaded image path.');
+      return;
+    }
     setSaving(true);
     try {
       const r = await fetch(`${API}/api/seo`, {
@@ -145,15 +164,15 @@ const SASEO = ({ showAlert }) => {
                 onChange={e => setField('siteKeywords', e.target.value)}
               />
             </div>
-            <div className="sa-form-group" style={{ gridColumn: '1 / -1' }}>
-              <label>Default OG Image URL <span style={{ fontWeight: 400, color: 'var(--sa-muted)', fontSize: 11 }}>(Open Graph / social share image)</span></label>
-              <input
-                type="url"
-                placeholder="https://…/og-image.png"
-                value={form.ogImage}
-                onChange={e => setField('ogImage', e.target.value)}
-              />
-            </div>
+            <ImageUploadField
+              label="Default OG Image (Social Share Image — Link or Upload from Device)"
+              value={form.ogImage}
+              onChange={(val) => setField('ogImage', val)}
+              uploading={uploadingOg}
+              onUploadFile={handleOgImageUpload}
+              placeholder="https://…/og-image.png or upload from device (recommended 1200×630)"
+              helperText="Paste any public image URL (https://…) or click Upload from Device (JPG, PNG, WebP, GIF up to 10MB — 1200×630 recommended)."
+            />
           </div>
 
           {/* ── Google Tools ─────────────────────────────────────────────────── */}
